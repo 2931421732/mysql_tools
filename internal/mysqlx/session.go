@@ -486,6 +486,13 @@ func (s *Session) Run(ctx context.Context, queryID, database, text string, maxRo
 			if len(batch) > 1 && batch[i].Message == "" {
 				batch[i].Message = fmt.Sprintf("result set %d of %d", i+1, len(batch))
 			}
+			if len(batch[i].Columns) > 0 {
+				db := database
+				if db == "" {
+					db = curDB
+				}
+				batch[i].Database, batch[i].Table, batch[i].PrimaryKey = s.resultKey(runCtx, db, stmt, batch[i].Columns)
+			}
 		}
 		results = append(results, batch...)
 		if err != nil {

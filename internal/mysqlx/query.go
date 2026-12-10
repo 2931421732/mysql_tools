@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -27,6 +28,11 @@ type ResultSet struct {
 	// that the server stopped at the row cap.
 	Offset       int      `json:"offset"`
 	HasMore      bool     `json:"hasMore"`
+	// Database/Table/PrimaryKey describe the single table a SELECT reads from,
+	// so the query result grid can edit and delete rows by their real key.
+	Database   string   `json:"database,omitempty"`
+	Table      string   `json:"table,omitempty"`
+	PrimaryKey []string `json:"primaryKey,omitempty"`
 	Statement    string   `json:"statement"`
 	Columns      []Column `json:"columns"`
 	Rows         [][]any  `json:"rows"`
@@ -102,6 +108,64 @@ func baseType(t string) string {
 	t = strings.ReplaceAll(t, "UNSIGNED", "")
 	t = strings.ReplaceAll(t, "ZEROFILL", "")
 	return strings.TrimSpace(t)
+}
+
+var fromTableRe = regexp.MustCompile("(?is)\\bfrom\\s+((?:`[^`]+`|[A-Za-z0-9_$]+)(?:\\s*\\.\\s*(?:`[^`]+`|[A-Za-z0-9_$]+))?)")
+
+// parseFromTable extracts the first real table of a simple SELECT.
+func parseFromTable(stmt string) (string, string, bool) {
+	m := fromTableRe.FindStringSubmatch(stmt)
+	if m == nil {
+		return "", "", false
+	}
+	clean := func(s string) string { return strings.Trim(strings.TrimSpace(s), "`") }
+	parts := strings.Split(m[1], ".")
+	if len(parts) == 2 {
+		return clean(parts[0]), clean(parts[1]), true
+	}
+	return "", clean(parts[0]), true
+}
+
+// resultKey reports the row identity of a query result: for a single-table
+// SELECT whose primary key columns are all projected, the grid can edit and
+// delete rows exactly like the table browser.
+func (s *Session) resultKey(ctx context.Context, db, stmt string, cols []Column) (string, string, []string) {
+	if !IsReadStatement(stmt) {
+		return "", "", nil
+	}
+	lower := strings.ToLower(stmt)
+	if strings.Contains(lower, " join ") || strings.Contains(lower, " union ") {
+		return "", "", nil
+	}
+	dbName, table, ok := parseFromTable(stmt)
+	if !ok || table == "" {
+		return "", "", nil
+	}
+	if dbName == "" {
+		s.mu.Lock()
+		dbName = s.currentDB
+		s.mu.Unlock()
+		if db == "" && dbName == "" {
+			return "", "", nil
+		}
+	}
+	if dbName == "" {
+		dbName = db
+	}
+	pk, err := s.primaryKey(ctx, dbName, table)
+	if err != nil || len(pk) == 0 {
+		return "", "", nil
+	}
+	have := make(map[string]bool, len(cols))
+	for _, c := range cols {
+		have[strings.ToLower(c.Name)] = true
+	}
+	for _, k := range pk {
+		if !have[strings.ToLower(k)] {
+			return "", "", nil
+		}
+	}
+	return dbName, table, pk
 }
 
 func isBinaryType(t string) bool {

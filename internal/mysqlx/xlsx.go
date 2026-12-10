@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/xuri/excelize/v2"
@@ -102,6 +103,86 @@ func (s *Session) ExportTableXLSX(ctx context.Context, req RowsRequest, includeS
 		if err := addSQLSheet(f, sqlText); err != nil {
 			return count, err
 		}
+	}
+	return count, f.Write(w)
+}
+
+// ExportQueryXLSX streams the complete result of a statement. The grid only
+// loads one page at a time, so exporting what the UI holds would silently
+// drop rows; this runs the statement once and writes every row it returns
+// (capped so a runaway query cannot produce an unbounded file).
+func (s *Session) ExportQueryXLSX(ctx context.Context, sqlText string, includeSQL bool, w io.Writer) (int64, error) {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+
+	if strings.TrimSpace(sqlText) == "" {
+		return 0, fmt.Errorf("sql is required")
+	}
+	rows, err := s.conn.QueryContext(ctx, sqlText)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	header, err := rows.Columns()
+	if err != nil {
+		return 0, err
+	}
+	types, _ := rows.ColumnTypes()
+	colDefs := describeColumns(header, types)
+
+	f := excelize.NewFile()
+	defer f.Close()
+	_ = f.SetSheetName("Sheet1", "Data")
+	sw, err := f.NewStreamWriter("Data")
+	if err != nil {
+		return 0, err
+	}
+	headStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}})
+	head := make([]any, len(header))
+	for i, name := range header {
+		head[i] = excelize.Cell{StyleID: headStyle, Value: name}
+	}
+	if err := sw.SetRow("A1", head); err != nil {
+		return 0, err
+	}
+	_ = sw.SetColWidth(1, len(header), 16)
+
+	values := make([]sql.RawBytes, len(header))
+	ptrs := make([]any, len(header))
+	for i := range values {
+		ptrs[i] = &values[i]
+	}
+	var count int64
+	for rows.Next() {
+		if count >= exportRowLimit {
+			break
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return count, err
+		}
+		row := make([]any, len(header))
+		for i := range values {
+			row[i] = xlsxCell(EncodeCell(values[i], colDefs[i]), colDefs[i].DBType)
+		}
+		axis, _ := excelize.CoordinatesToCellName(1, int(count)+2)
+		if err := sw.SetRow(axis, row); err != nil {
+			return count, err
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return count, err
+	}
+	if err := sw.Flush(); err != nil {
+		return count, err
+	}
+	_ = f.SetPanes("Data", &excelize.Panes{Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft"})
+	if len(header) > 0 {
+		last, _ := excelize.ColumnNumberToName(len(header))
+		_ = f.AutoFilter("Data", "A1:"+last+"1", nil)
+	}
+	if includeSQL {
+		_ = addSQLSheet(f, sqlText)
 	}
 	return count, f.Write(w)
 }

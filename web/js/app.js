@@ -1050,18 +1050,46 @@ function renderQueryResults(tab) {
   const entry = entries[tab.activeResult];
   if (!entry) return;
   if (entry.kind === 'grid') {
-    tabsEl.append(h('button', { class: 'btn sm', style: { marginLeft: '8px' }, title: 'Export Excel', html: icon('download') + '<span>Excel</span>', onClick: () => exportQueryXLSX(tab, entry) }));
+    const rs = entry.rs;
+    // When the SELECT reads a single table and projects its primary key, the
+    // server reports that key so the result grid can edit, delete and generate
+    // SQL for a row exactly like the table browser.
+    const editable = !!(rs.primaryKey && rs.primaryKey.length);
+    tabsEl.append(h('button', { class: 'btn sm', style: { marginLeft: '8px' }, title: '导出全部结果到 Excel', html: icon('download') + '<span>Excel</span>', onClick: () => exportQueryXLSX(tab, entry) }));
     tabsEl.append(h('button', { class: 'btn sm', title: '查看当前单元格完整内容', html: icon('file') + '<span>详情</span>', onClick: () => {
       const sel = tab.queryGrid?.selected;
       if (!sel || sel.row < 0 || sel.col < 0) { toast('请先选择一个单元格', 'warn', 2400); return; }
       openCellDetail(tab, sel.row, sel.col);
     } }));
+    if (editable) {
+      tabsEl.append(h('button', { class: 'btn sm', title: '删除选中行', html: icon('trash') + '<span>删除行</span>', onClick: () => {
+        const sel = tab.queryGrid?.selected;
+        if (!sel || sel.row < 0) { toast('请先选择一行', 'warn', 2400); return; }
+        queryDeleteRow(tab, rs, sel.row);
+      } }));
+      tabsEl.append(h('button', { class: 'btn sm', title: '生成当前行的 SQL', html: icon('terminal') + '<span>生成 SQL</span>', onClick: () => {
+        const sel = tab.queryGrid?.selected;
+        if (!sel || sel.row < 0) { toast('请先选择一行', 'warn', 2400); return; }
+        queryRowSQL(tab, rs, sel.row, 'update');
+      } }));
+    }
     const host = h('div', { style: { flex: '1', minHeight: '0' } });
     bodyEl.append(host);
-    const grid = new Grid(host, { sortable: false, emptyText: '查询没有返回数据', onDetail: (row, col) => openCellDetail(tab, row, col) });
+    const grid = new Grid(host, {
+      sortable: false,
+      emptyText: '查询没有返回数据',
+      onDetail: (row, col) => openCellDetail(tab, row, col),
+      onEdit: (row, col, value) => queryUpdateCell(tab, rs, row, col, value),
+      onDeleteRow: (row) => queryDeleteRow(tab, rs, row),
+      onGenerateSQL: (row, kind) => queryRowSQL(tab, rs, row, kind),
+      canEdit: () => editable,
+    });
     tab.queryGrid = grid;
-    tab.currentRS = entry.rs;
-    grid.setData({ columns: entry.rs.columns, rows: entry.rs.rows, pk: [] });
+    tab.currentRS = rs;
+    grid.setData({ columns: rs.columns, rows: rs.rows, pk: rs.primaryKey || [], editable });
+    if (editable) {
+      bodyEl.append(h('div', { class: 'pager' }, h('span', { class: 'faint' }, `可直接编辑/删除（行标识：${rs.primaryKey.join(', ')}）`)));
+    }
     if (entry.rs.hasMore) {
       // The server capped the result; offer the next page instead of leaving
       // the user with a silently short table.
@@ -1889,6 +1917,70 @@ async function generateRowSQL(tab, row, kind) {
   }
 }
 
+// PK values of one query-result row, in the shape /api/rows/* expects.
+function queryRowPK(rs, row) {
+  const pk = {};
+  for (const key of rs.primaryKey || []) {
+    const idx = rs.columns.findIndex((c) => c.name === key);
+    const v = rs.rows[row]?.[idx];
+    pk[key] = v === null || v === undefined ? null : String(v);
+  }
+  return pk;
+}
+
+async function queryUpdateCell(tab, rs, row, col, value) {
+  if (!rs.database || !rs.table) return;
+  const column = rs.columns[col].name;
+  const pk = queryRowPK(rs, row);
+  const original = rs.rows[row]?.[col];
+  const res = await withTabSession(tab, (sid) => apiPost('/api/rows/update', {
+    session: sid, database: rs.database, table: rs.table, pk,
+    changes: { [column]: value },
+    expected: { [column]: original === null || original === undefined ? null : String(original) },
+  }));
+  if (!res.affected) throw new Error('没有行被更新（数据可能已被修改）');
+  rs.rows[row][col] = value;
+  toast('已更新 1 行', 'ok', 1400);
+  renderQueryResults(tab);
+}
+
+async function queryDeleteRow(tab, rs, row) {
+  if (!rs.database || !rs.table) return;
+  const pk = queryRowPK(rs, row);
+  const text = Object.entries(pk).map(([k, v]) => `${k}=${v === null ? 'NULL' : v}`).join(', ');
+  const ok = await confirmDialog({
+    title: '删除行',
+    message: `确定删除 <code>${escapeHtml(rs.table)}</code> 中主键为 <code>${escapeHtml(text)}</code> 的行？此操作不可撤销。`,
+    confirmText: '删除',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await withTabSession(tab, (sid) => apiPost('/api/rows/delete', { session: sid, database: rs.database, table: rs.table, pk }));
+    toast(`已删除 ${res.affected} 行`, 'ok');
+    rs.rows.splice(row, 1);
+    rs.rowCount = rs.rows.length;
+    renderQueryResults(tab);
+  } catch (err) { toast(err.message, 'err', 6000); }
+}
+
+async function queryRowSQL(tab, rs, row, kind) {
+  if (!rs.database || !rs.table) return;
+  const values = {};
+  rs.columns.forEach((c, i) => {
+    const v = rs.rows[row]?.[i];
+    values[c.name] = v === null || v === undefined ? null : String(v);
+  });
+  try {
+    await ensureTabSession(tab);
+    const res = await apiPost('/api/rows/sql', {
+      session: tab.sessionId, database: rs.database, table: rs.table,
+      kind, values, pk: queryRowPK(rs, row),
+    });
+    showSQLPreview({ db: rs.database, table: rs.table, connId: tab.connId }, res.sql, kind);
+  } catch (err) { toast(err.message, 'err', 6000); }
+}
+
 function showSQLPreview(tab, sql, kind) {
   const body = h('div', { class: 'sql-preview' },
     h('div', { class: 'faint', style: { fontSize: '11.5px', marginBottom: '8px' } },
@@ -2157,16 +2249,20 @@ async function exportTableXLSX(tab) {
 function exportQueryXLSX(tab, entry) {
   if (!entry || !entry.rs) return;
   const rs = entry.rs;
-  if (!rs.columns?.length) { toast('没有可导出的数据', 'warn'); return; }
+  const sql = rs.statement || tab.sql;
+  if (!sql || !sql.trim()) { toast('没有可导出的 SQL', 'warn'); return; }
   xlsxExportDialog({
-    title: '导出 Excel',
-    sql: rs.statement || tab.sql,
+    title: '导出 Excel（全部结果）',
+    sql,
     onConfirm: async (includeSQL) => {
       try {
+        // Export re-runs the statement on the server: the grid only holds the
+        // current page, and exporting that page would silently drop rows.
+        const sid = await ensureTabSession(tab);
         await postXLSX({
-          kind: 'result', columns: rs.columns, rows: rs.rows, sql: rs.statement || tab.sql, includeSQL,
+          kind: 'query', session: sid, database: tab.db, sql, includeSQL,
         }, `query-${rs.index || 1}.xlsx`);
-        toast('已导出 Excel', 'ok');
+        toast('已导出全部结果', 'ok');
       } catch (err) { toast(err.message, 'err', 6000); }
     },
   });

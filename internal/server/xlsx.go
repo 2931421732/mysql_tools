@@ -40,6 +40,25 @@ func (s *Server) handleExportXLSX(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.xlsx"`)
 	w.Header().Set("Cache-Control", "no-store")
 
+	// kind=query re-runs the statement on the server so the export contains
+	// every row, not just the page the grid happens to be showing.
+	if req.Kind == "query" {
+		sess, ok := sessionByID(s, w, req.Session)
+		if !ok {
+			return
+		}
+		if strings.TrimSpace(req.SQL) == "" {
+			fail(w, http.StatusBadRequest, errors.New("sql is required"))
+			return
+		}
+		exportSess, done := s.exportSession(sess, req.Database)
+		defer done()
+		if _, err := exportSess.ExportQueryXLSX(r.Context(), req.SQL, req.IncludeSQL, w); err != nil {
+			log.Printf("xlsx query export: %v", err)
+		}
+		return
+	}
+
 	if req.Kind == "result" {
 		if len(req.Rows) > 50000 {
 			fail(w, http.StatusBadRequest, errors.New("result is too large to export; narrow the query"))
