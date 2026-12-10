@@ -88,7 +88,9 @@ func (s *Server) handleExportXLSX(w http.ResponseWriter, r *http.Request) {
 	rowsReq := req.RowsRequest
 	rowsReq.Database = req.Database
 	rowsReq.Table = req.Table
-	if _, err := sess.ExportTableXLSX(r.Context(), rowsReq, req.IncludeSQL, sqlText, w); err != nil {
+	exportSess, done := s.exportSession(sess, req.Database)
+	defer done()
+	if _, err := exportSess.ExportTableXLSX(r.Context(), rowsReq, req.IncludeSQL, sqlText, w); err != nil {
 		// Headers may already be sent; log only.
 		log.Printf("xlsx export: %v", err)
 	}

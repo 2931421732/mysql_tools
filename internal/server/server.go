@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -54,6 +55,7 @@ func (s *Server) Handler() http.Handler {
 		"/api/table":                     s.handleTable,
 		"/api/query":                     s.handleQuery,
 		"/api/query/cancel":              s.handleCancel,
+		"/api/query/cell":                s.handleQueryCell,
 		"/api/rows":                      s.handleRows,
 		"/api/rows/update":               s.handleUpdateRow,
 		"/api/rows/insert":               s.handleInsertRow,
@@ -95,14 +97,35 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A per-request id makes it possible to correlate a UI error with the
+		// server log. Clients see it in X-NavMini-Request-Id.
+		rid := r.Header.Get("X-NavMini-Request-Id")
+		if rid == "" {
+			rid = fmt.Sprintf("%x", time.Now().UnixNano())
+		}
+		w.Header().Set("X-NavMini-Request-Id", rid)
+		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, rid))
 		if !strings.HasPrefix(r.URL.Path, "/api/") {
 			next.ServeHTTP(w, r)
 			return
 		}
 		started := time.Now()
 		next.ServeHTTP(w, r)
-		log.Printf("%s %s %dms", r.Method, r.URL.Path, time.Since(started).Milliseconds())
+		// Structured key=value line so logs can be parsed without regexes.
+		log.Printf("method=%s path=%s status=%d dur_ms=%d req_id=%s", r.Method, r.URL.Path, statusRecorder(w), time.Since(started).Milliseconds(), rid)
 	})
+}
+
+// requestIDKey carries the per-request id in the context.
+type requestIDKey struct{}
+
+// statusRecorder is a best-effort status code reader. The response writer is
+// not wrapped globally, so this returns 0 when the handler wrote directly.
+func statusRecorder(w http.ResponseWriter) int {
+	if sr, ok := w.(interface{ Status() int }); ok {
+		return sr.Status()
+	}
+	return 0
 }
 
 func (s *Server) recoverer(next http.Handler) http.Handler {

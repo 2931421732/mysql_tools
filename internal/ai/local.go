@@ -60,6 +60,22 @@ func readConfigFile(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
+// NormalizeProvider exposes the canonical provider id to other packages so
+// the mapping exists in exactly one place.
+func NormalizeProvider(p string) string { return normalizeProvider(p) }
+
+// ProtocolFor returns the wire protocol used to talk to a provider.
+func ProtocolFor(p string) string {
+	switch normalizeProvider(p) {
+	case "claude-code":
+		return "anthropic-messages"
+	case "codex":
+		return "openai-responses"
+	default:
+		return "openai-chat"
+	}
+}
+
 func normalizeProvider(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
 	case "claude", "claude-code", "claudecode":

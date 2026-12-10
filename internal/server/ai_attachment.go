@@ -14,6 +14,14 @@ import (
 	"github.com/xuri/excelize/v2"
 )
 
+const (
+	// aiAttachmentPreviewChars is how much attachment text the upload response
+	// echoes back to the UI; aiAttachmentPromptChars is how much reaches the
+	// model. These used to be unrelated magic numbers.
+	aiAttachmentPreviewChars = 6000
+	aiAttachmentPromptChars  = 30000
+)
+
 type aiAttachment struct {
 	ID       string        `json:"id"`
 	UploadID string        `json:"uploadId,omitempty"`
@@ -63,9 +71,9 @@ func (s *Server) handleAIAttachment(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusInternalServerError, err)
 			return
 		}
-		text := summary
-		if len(text) > 6000 {
-			text = text[:6000] + "\n…"
+		text := clipAttachmentText(summary, false)
+		if len(text) > aiAttachmentPreviewChars {
+			text = text[:aiAttachmentPreviewChars] + "\n…"
 		}
 		info.ID, info.Kind, info.Text = id, "text", text
 		writeJSON(w, http.StatusOK, info)
@@ -123,8 +131,8 @@ func (s *Server) handleAIAttachment(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		text := strings.ToValidUTF8(string(data), "\uFFFD")
-		if len(text) > 6000 {
-			text = text[:6000] + "\n…"
+		if len(text) > aiAttachmentPreviewChars {
+			text = text[:aiAttachmentPreviewChars] + "\n…"
 		}
 		info.ID, info.Kind, info.Text = id, "text", text
 	default:
@@ -324,7 +332,7 @@ func isSourceName(ext string) bool {
 
 // Logs keep both the beginning and the end; source/text keep the beginning.
 func clipAttachmentText(text string, log bool) string {
-	const max = 30000
+	const max = aiAttachmentPromptChars
 	if len(text) <= max {
 		return text
 	}

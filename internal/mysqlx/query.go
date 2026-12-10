@@ -1,8 +1,10 @@
 package mysqlx
 
 import (
+	"context"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 )
@@ -20,7 +22,11 @@ type Column struct {
 }
 
 type ResultSet struct {
-	Index        int      `json:"index"`
+	Index int `json:"index"`
+	// Offset is the row offset this result set started at; HasMore reports
+	// that the server stopped at the row cap.
+	Offset       int      `json:"offset"`
+	HasMore      bool     `json:"hasMore"`
 	Statement    string   `json:"statement"`
 	Columns      []Column `json:"columns"`
 	Rows         [][]any  `json:"rows"`
@@ -115,6 +121,65 @@ func isNumericType(t string) bool {
 		return true
 	}
 	return false
+}
+
+// QueryCell re-executes the statement and returns one cell in full. The grid
+// truncates cells to keep responses small; the detail panel needs the original
+// value, including values larger than the response cap.
+func (s *Session) QueryCell(ctx context.Context, sqlText string, row int, column string) (string, bool, int64, error) {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+
+	if strings.TrimSpace(sqlText) == "" {
+		return "", false, 0, fmt.Errorf("sql is required")
+	}
+	rows, err := s.conn.QueryContext(ctx, sqlText)
+	if err != nil {
+		return "", false, 0, err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return "", false, 0, err
+	}
+	target := -1
+	for i, name := range cols {
+		if name == column {
+			target = i
+			break
+		}
+	}
+	if target < 0 {
+		return "", false, 0, fmt.Errorf("column %q is not in the result set", column)
+	}
+	types, _ := rows.ColumnTypes()
+	defs := describeColumns(cols, types)
+	values := make([]sql.RawBytes, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range values {
+		ptrs[i] = &values[i]
+	}
+	for i := 0; rows.Next(); i++ {
+		if err := rows.Scan(ptrs...); err != nil {
+			return "", false, 0, err
+		}
+		if i != row {
+			continue
+		}
+		v := values[target]
+		if v == nil {
+			return "", true, 0, nil
+		}
+		size := int64(len(v))
+		if len(v) > 8<<20 {
+			v = v[:8<<20]
+		}
+		if defs[target].Binary {
+			return "0x" + hex.EncodeToString(v), false, size, nil
+		}
+		return string(v), false, size, nil
+	}
+	return "", false, 0, fmt.Errorf("row %d is not in the result set", row)
 }
 
 // SplitStatements splits a SQL script on top-level semicolons. Quotes,

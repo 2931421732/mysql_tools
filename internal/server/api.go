@@ -53,8 +53,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 
 type connectionPayload struct {
 	config.Connection
-	Password    string `json:"password"`
-	SSHPassword string `json:"sshPassword"`
+	Password           string `json:"password"`
+	SSHPassword        string `json:"sshPassword"`
+	SSHPassphrase      string `json:"sshPassphrase"`
+	ClearPassword      bool   `json:"clearPassword"`
+	ClearSSHPassword   bool   `json:"clearSSHPassword"`
+	ClearSSHPassphrase bool   `json:"clearSSHPassphrase"`
 }
 
 func (p connectionPayload) toConnection() config.Connection {
@@ -65,6 +69,12 @@ func (p connectionPayload) toConnection() config.Connection {
 	if p.SSHPassword != "" {
 		c.SSH.Password = p.SSHPassword
 	}
+	if p.SSHPassphrase != "" {
+		c.SSH.Passphrase = p.SSHPassphrase
+	}
+	c.ClearPassword = p.ClearPassword
+	c.ClearSSHPassword = p.ClearSSHPassword
+	c.ClearSSHPassphrase = p.ClearSSHPassphrase
 	return c
 }
 
@@ -234,6 +244,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		SQL      string `json:"sql"`
 		Database string `json:"database"`
 		MaxRows  int    `json:"maxRows"`
+		Offset   int    `json:"offset"`
 		QueryID  string `json:"queryId"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
@@ -248,7 +259,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		req.MaxRows = s.store.GetSettings().MaxRows
 	}
 	started := time.Now()
-	results, runErr := sess.Run(r.Context(), req.QueryID, req.Database, req.SQL, req.MaxRows)
+	results, runErr := sess.Run(r.Context(), req.QueryID, req.Database, req.SQL, req.MaxRows, req.Offset)
 	elapsed := time.Since(started).Milliseconds()
 	if results == nil {
 		results = []mysqlx.ResultSet{}
@@ -277,6 +288,34 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		payload["error"] = runErr.Error()
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+// handleQueryCell re-reads one cell without the 1 MiB response cap, so the
+// detail panel can show a value the grid only displayed truncated.
+func (s *Server) handleQueryCell(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var req struct {
+		Session string `json:"session"`
+		SQL     string `json:"sql"`
+		Row     int    `json:"row"`
+		Column  string `json:"column"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	sess, ok := sessionByID(s, w, req.Session)
+	if !ok {
+		return
+	}
+	value, isNull, size, err := sess.QueryCell(r.Context(), req.SQL, req.Row, req.Column)
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"value": value, "null": isNull, "bytes": size})
 }
 
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
@@ -450,14 +489,18 @@ func (s *Server) handleProcesslist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	list, err := sess.Processlist(r.Context())
-	if err != nil {
-		fail(w, http.StatusBadGateway, err)
-		return
-	}
 	if list == nil {
 		list = []mysqlx.Process{}
 	}
-	writeJSON(w, http.StatusOK, list)
+	// A missing PROCESS privilege is a degraded mode, not a failure: report it
+	// so the UI can hide the kill buttons and say why.
+	payload := map[string]any{"processes": list, "limited": false}
+	if err != nil {
+		payload["processes"] = []mysqlx.Process{}
+		payload["limited"] = true
+		payload["reason"] = "当前账号缺少 PROCESS 权限，无法查看进程列表"
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {
@@ -511,6 +554,16 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// exportSession opens a dedicated connection for a long export so the shared,
+// interactive session is not blocked. It falls back to the caller session.
+func (s *Server) exportSession(sess *mysqlx.Session, db string) (*mysqlx.Session, func()) {
+	ds, err := s.mgr.OpenDedicated(sess.Conn, db)
+	if err != nil || ds == nil {
+		return sess, func() {}
+	}
+	return ds, func() { s.mgr.Close(ds.ID) }
+}
+
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	if !requirePost(w, r) {
 		return
@@ -541,7 +594,9 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	w.Header().Set("Cache-Control", "no-store")
-	if _, err := sess.ExportTable(r.Context(), req.RowsRequest, w); err != nil {
+	exportSess, done := s.exportSession(sess, req.Database)
+	defer done()
+	if _, err := exportSess.ExportTable(r.Context(), req.RowsRequest, w); err != nil {
 		log.Printf("export %s.%s: %v", req.Database, req.Table, err)
 	}
 }
@@ -736,7 +791,9 @@ func (s *Server) handleDatabaseExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/sql; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	w.Header().Set("Cache-Control", "no-store")
-	if _, err := sess.ExportDatabaseSQL(r.Context(), mysqlx.DatabaseExportRequest{
+	exportSess, done := s.exportSession(sess, req.Database)
+	defer done()
+	if _, err := exportSess.ExportDatabaseSQL(r.Context(), mysqlx.DatabaseExportRequest{
 		Database: req.Database, Mode: req.Mode, DataTables: req.DataTables,
 	}, w); err != nil {
 		log.Printf("database export %s: %v", req.Database, err)

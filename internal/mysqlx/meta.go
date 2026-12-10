@@ -106,6 +106,10 @@ type ServerStatus struct {
 	Variables []KV  `json:"variables"`
 	Uptime    int64 `json:"uptime"`
 	Queries   int64 `json:"queries"`
+	// Limited is set when the account lacks PROCESS/REFRESH and the data was
+	// collected at session scope instead of server scope.
+	Limited bool   `json:"limited"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 func (s *Session) Databases(ctx context.Context) ([]Database, error) {
@@ -162,7 +166,30 @@ func (s *Session) Objects(ctx context.Context, db string) ([]Object, error) {
 		}
 		out = append(out, o)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Stored routines, triggers and events are first-class objects too; they
+		// are listed after tables/views so the tree keeps its usual shape.
+	for _, q := range []struct{ sql, kind string }{
+		{`SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=? ORDER BY ROUTINE_NAME`, ""},
+		{`SELECT TRIGGER_NAME, 'TRIGGER' FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? ORDER BY TRIGGER_NAME`, ""},
+		{`SELECT EVENT_NAME, 'EVENT' FROM information_schema.EVENTS WHERE EVENT_SCHEMA=? ORDER BY EVENT_NAME`, ""},
+	} {
+		rs, err := s.conn.QueryContext(ctx, q.sql, db)
+		if err != nil {
+			continue // missing privilege: keep the tables we already have
+		}
+		for rs.Next() {
+			var name, kind string
+			if err := rs.Scan(&name, &kind); err != nil {
+				break
+			}
+			out = append(out, Object{Name: name, Type: kind})
+		}
+		rs.Close()
+	}
+	return out, nil
 }
 
 func (s *Session) Columns(ctx context.Context, db, table string) ([]TableColumn, error) {
@@ -465,7 +492,14 @@ func (s *Session) Status(ctx context.Context) (*ServerStatus, error) {
 	out := &ServerStatus{}
 	rows, err := s.conn.QueryContext(ctx, "SHOW GLOBAL STATUS")
 	if err != nil {
-		return nil, err
+		// SHOW GLOBAL STATUS needs the PROCESS privilege; degrade to session
+		// scope so the monitor still shows something instead of failing.
+		out.Limited = true
+		out.Reason = "当前账号缺少 PROCESS 权限，已降级为会话级状态"
+		rows, err = s.conn.QueryContext(ctx, "SHOW SESSION STATUS")
+		if err != nil {
+			return nil, err
+		}
 	}
 	for rows.Next() {
 		var name, value string

@@ -4,7 +4,9 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +35,11 @@ type Connection struct {
 	SSLMode   string    `json:"sslMode"`
 	Timeout   int       `json:"timeout"`
 	SSH       SSHConfig `json:"ssh"`
+	// Clear* flags let the client remove a stored secret explicitly, since an
+	// empty password otherwise means "keep the saved one".
+	ClearPassword     bool `json:"-"`
+	ClearSSHPassword  bool `json:"-"`
+	ClearSSHPassphrase bool `json:"-"`
 	Remark    string    `json:"remark"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
@@ -44,9 +51,15 @@ type SSHConfig struct {
 	Port        int    `json:"port"`
 	User        string `json:"user"`
 	Auth        string `json:"auth"` // password | key | agent
-	KeyPath     string `json:"keyPath"`
-	Password    string `json:"-"`
-	HasPassword bool   `json:"hasPassword"`
+	KeyPath string `json:"keyPath"`
+	// Passphrase unlocks an encrypted private key; it is separate from the SSH
+	// login password and is encrypted at rest like the password.
+	Passphrase    string `json:"-"`
+	HasPassphrase bool   `json:"hasPassphrase"`
+	// IgnoreHostKey disables the known_hosts check for this connection only.
+	IgnoreHostKey bool   `json:"ignoreHostKey"`
+	Password      string `json:"-"`
+	HasPassword   bool   `json:"hasPassword"`
 }
 
 func (c Connection) Addr() string {
@@ -75,8 +88,9 @@ func (c Connection) Clone() Connection {
 
 type storedConnection struct {
 	Connection
-	PasswordEnc    string `json:"passwordEnc,omitempty"`
-	SSHPasswordEnc string `json:"sshPasswordEnc,omitempty"`
+	PasswordEnc       string `json:"passwordEnc,omitempty"`
+	SSHPasswordEnc    string `json:"sshPasswordEnc,omitempty"`
+	SSHPassphraseEnc  string `json:"sshPassphraseEnc,omitempty"`
 }
 
 // Settings holds UI preferences that survive restarts.
@@ -89,6 +103,10 @@ type Settings struct {
 	FontFamily  string `json:"fontFamily"`  // system | mono | serif
 	Background  string `json:"background"`  // stored image filename, empty = none
 	DefaultSort bool   `json:"defaultSort"` // order by primary key DESC when no explicit sort
+	// FullHistory keeps complete SQL text in history.json. Off by default so
+	// INSERT values and personal data are not written to disk; only the first
+	// line plus a digest is stored then.
+	FullHistory bool `json:"fullHistory"`
 }
 
 func DefaultSettings() Settings {
@@ -133,8 +151,11 @@ func DefaultAIConfig() AIConfig {
 
 // HistoryEntry is one executed statement.
 type HistoryEntry struct {
-	ID       string    `json:"id"`
+	ID string `json:"id"`
+	// SQL is the full statement only when Settings.FullHistory is on;
+	// otherwise it holds the first line and Digest identifies the statement.
 	SQL      string    `json:"sql"`
+	Digest   string    `json:"digest,omitempty"`
 	Source   string    `json:"source,omitempty"`
 	ConnName string    `json:"connName"`
 	Database string    `json:"database"`
@@ -290,11 +311,14 @@ func (s *Store) Upsert(in Connection) (Connection, error) {
 	if idx >= 0 {
 		old := s.conns[idx]
 		in.CreatedAt = old.CreatedAt
-		if in.Password == "" {
+		if in.Password == "" && !in.ClearPassword {
 			in.Password = old.Password
 		}
-		if in.SSH.Password == "" {
+		if in.SSH.Password == "" && !in.ClearSSHPassword {
 			in.SSH.Password = old.SSH.Password
+		}
+		if in.SSH.Passphrase == "" && !in.ClearSSHPassphrase {
+			in.SSH.Passphrase = old.SSH.Passphrase
 		}
 	} else {
 		in.CreatedAt = now
@@ -305,6 +329,7 @@ func (s *Store) Upsert(in Connection) (Connection, error) {
 	in.UpdatedAt = now
 	in.HasSecret = in.Password != ""
 	in.SSH.HasPassword = in.SSH.Password != ""
+	in.SSH.HasPassphrase = in.SSH.Passphrase != ""
 
 	if idx >= 0 {
 		s.conns[idx] = in
@@ -397,6 +422,11 @@ func (s *Store) History() []HistoryEntry {
 func (s *Store) AddHistory(e HistoryEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.settings.FullHistory {
+		sum := sha256.Sum256([]byte(e.SQL))
+		e.Digest = hex.EncodeToString(sum[:])[:16]
+		e.SQL = summarizeSQL(e.SQL)
+	}
 	e.ID = newID()
 	e.At = time.Now()
 	s.history = append(s.history, e)
@@ -404,6 +434,16 @@ func (s *Store) AddHistory(e HistoryEntry) {
 		s.history = s.history[len(s.history)-300:]
 	}
 	_ = writeJSONAtomic(filepath.Join(s.home, "history.json"), s.history, 0o600)
+}
+
+// summarizeSQL keeps the first line, which is enough to recognise a
+// statement without persisting parameter values.
+func summarizeSQL(sql string) string {
+	line := strings.TrimSpace(strings.SplitN(strings.TrimSpace(sql), "\n", 2)[0])
+	if len(line) > 200 {
+		line = line[:200] + "…"
+	}
+	return line
 }
 
 func (s *Store) ClearHistory() error {
@@ -438,8 +478,14 @@ func (s *Store) loadConnections() error {
 				c.SSH.Password = pw
 			}
 		}
+		if sc.SSHPassphraseEnc != "" {
+			if pw, err := openSealed(s.key, sc.SSHPassphraseEnc); err == nil {
+				c.SSH.Passphrase = pw
+			}
+		}
 		c.HasSecret = c.Password != ""
 		c.SSH.HasPassword = c.SSH.Password != ""
+		c.SSH.HasPassphrase = c.SSH.Passphrase != ""
 		s.conns = append(s.conns, c)
 	}
 	return nil
@@ -451,6 +497,10 @@ func (s *Store) saveConnectionsLocked() error {
 		sc := storedConnection{Connection: c}
 		sc.Connection.Password = ""
 		sc.Connection.SSH.Password = ""
+		sc.Connection.SSH.Passphrase = ""
+		sc.Connection.ClearPassword = false
+		sc.Connection.ClearSSHPassword = false
+		sc.Connection.ClearSSHPassphrase = false
 		if c.Password != "" {
 			enc, err := seal(s.key, c.Password)
 			if err != nil {
@@ -464,6 +514,13 @@ func (s *Store) saveConnectionsLocked() error {
 				return err
 			}
 			sc.SSHPasswordEnc = enc
+		}
+		if c.SSH.Passphrase != "" {
+			enc, err := seal(s.key, c.SSH.Passphrase)
+			if err != nil {
+				return err
+			}
+			sc.SSHPassphraseEnc = enc
 		}
 		stored = append(stored, sc)
 	}

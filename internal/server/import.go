@@ -291,6 +291,9 @@ type importExecuteRequest struct {
 	Database  string            `json:"database"`
 	Table     string            `json:"table"`
 	Mapping   map[string]string `json:"mapping"` // source header index -> target column
+	// ContinueOnError imports the rows that are valid and reports the rest
+	// instead of rolling the whole file back.
+	ContinueOnError bool `json:"continueOnError"`
 }
 
 func (s *Server) handleImportExecute(w http.ResponseWriter, r *http.Request) {
@@ -370,14 +373,14 @@ func (s *Server) handleImportExecute(w http.ResponseWriter, r *http.Request) {
 	for i, c := range targets {
 		names[i] = c.Name
 	}
-	inserted, err := sess.InsertRows(r.Context(), req.Database, req.Table, names, rows, 250)
+	res, err := sess.InsertRowsChecked(r.Context(), req.Database, req.Table, names, rows, 250, req.ContinueOnError)
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"inserted": inserted, "scanned": len(rows),
-		"durationMs": time.Since(started).Milliseconds(),
+		"inserted": res.Inserted, "failed": res.Failed, "errors": res.Errors,
+		"scanned": len(rows), "durationMs": time.Since(started).Milliseconds(),
 	})
 }
 

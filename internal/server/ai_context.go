@@ -32,11 +32,30 @@ func normalizeAIMode(mode string) string {
 
 func aiChars(s string) int { return utf8.RuneCountInString(s) }
 
-func aiEstimateTokens(chars int) int {
-	if chars <= 0 {
-		return 0
+// aiEstimateTokens approximates the token count: CJK characters are roughly
+// one token each, latin text about four to six characters per token. A range
+// is returned so the UI never presents the number as exact.
+func aiEstimateTokens(text string) (int, int) {
+	cjk, latin := 0, 0
+	for _, r := range text {
+		if r >= 0x2E80 {
+			cjk++
+		} else {
+			latin++
+		}
 	}
-	return (chars + 2) / 3
+	if cjk == 0 && latin == 0 {
+		return 0, 0
+	}
+	low := cjk + (latin+5)/6
+	high := cjk + (latin+2)/3
+	return low, high
+}
+
+// midTokens is the midpoint of the estimate range, for compact payloads.
+func midTokens(text string) int {
+	low, high := aiEstimateTokens(text)
+	return (low + high) / 2
 }
 
 func clipAI(s string, max int) string {
@@ -151,8 +170,14 @@ func (s *Server) handleAIContext(w http.ResponseWriter, r *http.Request) {
 		historyChars += aiChars(m.Content)
 	}
 	preview := clipAI(out.System, 16000)
+	var historyText strings.Builder
+	for _, m := range req.Messages {
+		historyText.WriteString(m.Content)
+	}
+	low, high := aiEstimateTokens(out.System + historyText.String())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"mode": out.Mode, "chars": chars, "estimatedTokens": aiEstimateTokens(chars + historyChars),
+		"mode": out.Mode, "chars": chars, "estimatedTokens": (low + high) / 2,
+		"tokenRange": []int{low, high},
 		"systemChars": chars, "historyChars": historyChars,
 		"schemaChars": out.SchemaChars, "sqlChars": out.SQLChars,
 		"errorChars": out.ErrorChars, "attachmentChars": out.AttachmentChars,

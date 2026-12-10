@@ -8,27 +8,11 @@ import (
 	"navmini/internal/config"
 )
 
-func normalizeAIProvider(p string) string {
-	switch strings.ToLower(strings.TrimSpace(p)) {
-	case "claude-code", "claudecode", "claude":
-		return "claude-code"
-	case "codex":
-		return "codex"
-	default:
-		return "deepseek"
-	}
-}
+// Provider normalisation and protocol mapping live in the ai package; the
+// server only wraps them so the two copies cannot drift apart.
+func normalizeAIProvider(p string) string { return ai.NormalizeProvider(p) }
 
-func protocolForAIProvider(p string) string {
-	switch normalizeAIProvider(p) {
-	case "claude-code":
-		return "anthropic-messages"
-	case "codex":
-		return "openai-responses"
-	default:
-		return "openai-chat"
-	}
-}
+func protocolForAIProvider(p string) string { return ai.ProtocolFor(p) }
 
 func (s *Server) resolveAIProfile() (ai.ProviderProfile, error) {
 	cfg := s.store.GetAI()
@@ -53,6 +37,21 @@ func (s *Server) resolveAIProfile() (ai.ProviderProfile, error) {
 	}, nil
 }
 
+// modelChoices returns the selectable models for the configured provider.
+// DeepSeek keeps a short built-in list (it has no public /models endpoint),
+// everything else is fetched on demand by the settings dialog.
+func modelChoices(cfg config.AIConfig) []string {
+	switch ai.NormalizeProvider(cfg.Provider) {
+	case "deepseek":
+		return []string{"deepseek-chat", "deepseek-reasoner"}
+	default:
+		if m := strings.TrimSpace(cfg.Model); m != "" {
+			return []string{m}
+		}
+		return nil
+	}
+}
+
 func (s *Server) aiStatePayload() map[string]any {
 	cfg := s.store.GetAI()
 	out := map[string]any{
@@ -61,7 +60,7 @@ func (s *Server) aiStatePayload() map[string]any {
 		"baseURL": cfg.BaseURL, "model": cfg.Model,
 		"permission": cfg.Permission, "databases": cfg.Databases,
 		"autoExplain": cfg.AutoExplain, "hasKey": cfg.HasKey,
-		"models": []string{"deepseek-chat", "deepseek-reasoner"},
+		"models": modelChoices(cfg),
 	}
 	profile, err := s.resolveAIProfile()
 	if err != nil {

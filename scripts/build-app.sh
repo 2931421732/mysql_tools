@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-0.8.0}"
+VERSION="${VERSION:-0.9.0}"
 APP="dist/NavMini.app"
 GO_IMAGE="bin/navmini"
 

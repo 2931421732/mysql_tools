@@ -6,6 +6,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,7 +50,10 @@ func StartTunnel(cfg config.SSHConfig, target string) (*Tunnel, error) {
 		Timeout: 12 * time.Second,
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			fingerprint = ssh.FingerprintSHA256(key)
-			return nil
+			if cfg.IgnoreHostKey {
+				return nil
+			}
+			return checkHostKey(sshAddr, key)
 		},
 	}
 
@@ -87,8 +92,12 @@ func sshAuthMethods(cfg config.SSHConfig) ([]ssh.AuthMethod, error) {
 			return nil, fmt.Errorf("read private key: %w", err)
 		}
 		var signer ssh.Signer
-		if cfg.Password != "" {
-			signer, err = ssh.ParsePrivateKeyWithPassphrase(raw, []byte(cfg.Password))
+		passphrase := cfg.Passphrase
+		if passphrase == "" {
+			passphrase = cfg.Password // older profiles stored it in Password
+		}
+		if passphrase != "" {
+			signer, err = ssh.ParsePrivateKeyWithPassphrase(raw, []byte(passphrase))
 		} else {
 			signer, err = ssh.ParsePrivateKey(raw)
 		}
@@ -97,11 +106,7 @@ func sshAuthMethods(cfg config.SSHConfig) ([]ssh.AuthMethod, error) {
 		}
 		out = append(out, ssh.PublicKeys(signer))
 	case "agent":
-		sock := os.Getenv("SSH_AUTH_SOCK")
-		if sock == "" {
-			return nil, errors.New("SSH_AUTH_SOCK is not set")
-		}
-		conn, err := net.Dial("unix", sock)
+		conn, err := dialSSHAgent()
 		if err != nil {
 			return nil, fmt.Errorf("connect ssh-agent: %w", err)
 		}
@@ -145,6 +150,37 @@ func (t *Tunnel) Close() {
 		_ = t.listener.Close()
 		_ = t.client.Close()
 	})
+}
+
+// knownHostsMu serializes the trust-on-first-use store.
+var knownHostsMu sync.Mutex
+
+// checkHostKey implements TOFU: the first key seen for a host is remembered,
+// and a later connection presenting a different key is refused with both
+// fingerprints so the user can see what happened.
+func checkHostKey(hostport string, key ssh.PublicKey) error {
+	fp := ssh.FingerprintSHA256(key)
+	path := filepath.Join(config.DefaultHome(), "known_hosts")
+	knownHostsMu.Lock()
+	defer knownHostsMu.Unlock()
+	raw, _ := os.ReadFile(path)
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[0] != hostport {
+			continue
+		}
+		if fields[2] == fp {
+			return nil
+		}
+		return fmt.Errorf("SSH 主机密钥不匹配（%s）：已保存 %s，当前 %s。确认无误后可删除 %s 中对应行，或在连接里勾选“忽略主机密钥校验”",
+			hostport, fields[2], fp, path)
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	if f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		_, _ = fmt.Fprintf(f, "%s %s %s\n", hostport, key.Type(), fp)
+		_ = f.Close()
+	}
+	return nil
 }
 
 func expandHome(p string) string {

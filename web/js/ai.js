@@ -464,6 +464,9 @@ async function executeAI(r, btn, resultEl) {
       session: sid,
       database: firstDb(),
       sql: r.sql,
+      // The server only executes SQL whose one-time token matches, so what
+      // runs is exactly what the assistant produced.
+      sqlToken: r.sqlToken || '',
       confirmed: r.kind !== 'read',
     });
     if (!live) return;

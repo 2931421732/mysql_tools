@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,7 @@ type Session struct {
 	mu        sync.Mutex
 	runMu     sync.Mutex
 	closed    bool
+	refs      int
 	lastUsed  time.Time
 	currentDB string
 	cancels   map[string]context.CancelFunc
@@ -57,13 +59,54 @@ type SessionView struct {
 type Manager struct {
 	mu       sync.RWMutex
 	sessions map[string]*Session
+	// byConn maps a connection id to its shared session. Tabs, the object tree
+	// and the AI panel all acquire the same session instead of opening one
+	// MySQL connection each.
+	byConn map[string]*Session
 }
 
 func NewManager() *Manager {
-	return &Manager{sessions: make(map[string]*Session)}
+	return &Manager{sessions: make(map[string]*Session), byConn: make(map[string]*Session)}
+}
+
+// acquire returns the live shared session for conn, adding one reference.
+func (m *Manager) acquire(connID string) *Session {
+	if connID == "" {
+		return nil
+	}
+	m.mu.RLock()
+	cur, ok := m.byConn[connID]
+	m.mu.RUnlock()
+	if !ok || cur == nil {
+		return nil
+	}
+	cur.mu.Lock()
+	defer cur.mu.Unlock()
+	if cur.closed {
+		return nil
+	}
+	cur.refs++
+	cur.lastUsed = time.Now()
+	return cur
 }
 
 func (m *Manager) Open(conn config.Connection, database string) (*Session, error) {
+	return m.open(conn, database, true)
+}
+
+// OpenDedicated opens a private session. Long-running exports use it so they
+// cannot block the shared session the UI is talking to.
+func (m *Manager) OpenDedicated(conn config.Connection, database string) (*Session, error) {
+	return m.open(conn, database, false)
+}
+
+func (m *Manager) open(conn config.Connection, database string, share bool) (*Session, error) {
+	// Reuse the connection-level session when one is already open.
+	if share {
+		if shared := m.acquire(conn.ID); shared != nil {
+			return shared, nil
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
@@ -165,6 +208,20 @@ func (m *Manager) Open(conn config.Connection, database string) (*Session, error
 	}
 
 	m.mu.Lock()
+	if share {
+		// Another tab may have opened the same connection while we were dialling.
+		if cur, ok := m.byConn[conn.ID]; ok && cur.alive() {
+			cur.mu.Lock()
+			cur.refs++
+			cur.lastUsed = time.Now()
+			cur.mu.Unlock()
+			m.mu.Unlock()
+			s.closeResources()
+			return cur, nil
+		}
+		s.refs = 1
+		m.byConn[conn.ID] = s
+	}
 	m.sessions[s.ID] = s
 	m.mu.Unlock()
 	return s, nil
@@ -198,6 +255,9 @@ func (m *Manager) reapOnce(ttl time.Duration) {
 		s.mu.Unlock()
 		if idle > ttl {
 			delete(m.sessions, id)
+			if cur, ok2 := m.byConn[s.Conn.ID]; ok2 && cur == s {
+				delete(m.byConn, s.Conn.ID)
+			}
 			victims = append(victims, s)
 		}
 	}
@@ -213,20 +273,43 @@ func (s *Session) touch() {
 	s.mu.Unlock()
 }
 
+// Close releases one reference; the underlying connection is closed only when
+// the last tab using it goes away.
 func (m *Manager) Close(id string) {
 	m.mu.Lock()
 	s, ok := m.sessions[id]
-	delete(m.sessions, id)
-	m.mu.Unlock()
-	if ok {
-		s.Close()
+	if !ok {
+		m.mu.Unlock()
+		return
 	}
+	s.mu.Lock()
+	s.refs--
+	left := s.refs
+	s.mu.Unlock()
+	if left > 0 {
+		m.mu.Unlock()
+		return
+	}
+	delete(m.sessions, id)
+	if cur, ok2 := m.byConn[s.Conn.ID]; ok2 && cur == s {
+		delete(m.byConn, s.Conn.ID)
+	}
+	m.mu.Unlock()
+	s.Close()
+}
+
+// alive reports whether the session can still serve requests.
+func (s *Session) alive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed
 }
 
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
 	list := m.sessions
 	m.sessions = make(map[string]*Session)
+	m.byConn = make(map[string]*Session)
 	m.mu.Unlock()
 	for _, s := range list {
 		s.Close()
@@ -331,7 +414,7 @@ func (s *Session) loadInfo(ctx context.Context) error {
 // Run executes one or more statements sequentially on the session's single
 // pinned connection. It holds the session lock for the whole batch so that a
 // transaction (BEGIN ... COMMIT) sent as one batch behaves as expected.
-func (s *Session) Run(ctx context.Context, queryID, database, text string, maxRows int) ([]ResultSet, error) {
+func (s *Session) Run(ctx context.Context, queryID, database, text string, maxRows, offset int) ([]ResultSet, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -382,9 +465,15 @@ func (s *Session) Run(ctx context.Context, queryID, database, text string, maxRo
 
 	results := make([]ResultSet, 0, len(stmts))
 	seq := 0
+	// A page offset only makes sense for a single statement; multi-statement
+	// batches always start at the first row.
+	stmtOffset := 0
+	if offset > 0 && len(stmts) == 1 {
+		stmtOffset = offset
+	}
 	for idx, stmt := range stmts {
 		start := time.Now()
-		batch, err := s.runOne(runCtx, stmt, maxRows)
+		batch, err := s.runOne(runCtx, stmt, maxRows, stmtOffset)
 		elapsed := time.Since(start).Milliseconds()
 		// A statement can yield more than one result set (CALL, or a batch
 		// executed through a multi-statement driver). Index every result set
@@ -431,9 +520,9 @@ func (s *Session) Cancel(queryID string) bool {
 	return true
 }
 
-func (s *Session) runOne(ctx context.Context, stmt string, maxRows int) ([]ResultSet, error) {
+func (s *Session) runOne(ctx context.Context, stmt string, maxRows, offset int) ([]ResultSet, error) {
 	if IsReadStatement(stmt) {
-		return s.queryOne(ctx, stmt, maxRows)
+		return s.queryOne(ctx, stmt, maxRows, offset)
 	}
 	res, err := s.conn.ExecContext(ctx, stmt)
 	if err != nil {
@@ -455,8 +544,15 @@ func (s *Session) runOne(ctx context.Context, stmt string, maxRows int) ([]Resul
 // queryOne runs a statement that returns rows. CALL and similar statements can
 // return several result sets; every one of them is collected instead of being
 // overwritten by the next NextResultSet iteration.
-func (s *Session) queryOne(ctx context.Context, stmt string, maxRows int) ([]ResultSet, error) {
-	rows, err := s.conn.QueryContext(ctx, stmt)
+func (s *Session) queryOne(ctx context.Context, stmt string, maxRows, offset int) ([]ResultSet, error) {
+	query := stmt
+	if offset > 0 {
+		// Wrap the statement so the next page can be fetched without rewriting
+		// the user SQL; the driver still reports the projected columns.
+		query = "SELECT * FROM (" + strings.TrimSuffix(strings.TrimSpace(stmt), ";") + ") AS _nv_page LIMIT " +
+			strconv.Itoa(maxRows+1) + " OFFSET " + strconv.Itoa(offset)
+	}
+	rows, err := s.conn.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -476,6 +572,8 @@ func (s *Session) queryOne(ctx context.Context, stmt string, maxRows int) ([]Res
 				Rows:      data,
 				RowCount:  len(data),
 				Truncated: truncated,
+				Offset:    offset,
+				HasMore:   truncated,
 			})
 		}
 		if !rows.NextResultSet() {

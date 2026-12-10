@@ -851,11 +851,30 @@ function buildQueryTab(tab, initialSQL) {
     ...[100, 500, 1000, 5000].map((n) => h('option', { value: String(n) }, `${n} 行`)));
   limitSel.value = String(tab.maxRows);
 
+  // Loading a .sql file into the editor covers the "import a script" case;
+  // running it goes through the normal multi-statement path.
+  const sqlFile = h('input', { type: 'file', accept: '.sql,.txt', class: 'hidden' });
+  const openSqlBtn = h('button', { class: 'btn sm', title: '打开 .sql 文件' }, '打开 .sql');
+  openSqlBtn.addEventListener('click', () => sqlFile.click());
+  sqlFile.addEventListener('change', async () => {
+    const file = sqlFile.files && sqlFile.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      tab.editor.setValue(text);
+      tab.sql = text;
+      toast(`已载入 ${file.name}（${text.length} 字符）`, 'ok', 2600);
+    } catch (err) {
+      toast(err.message, 'err', 5000);
+    }
+    sqlFile.value = '';
+  });
   const toolbar = h('div', { class: 'qt-toolbar' },
     h('span', { class: 'conn-chip' }, h('span', { class: 'dot' }), conn?.name || '连接'),
     dbSel,
     h('span', { class: 'spacer' }),
     runBtn, runSelBtn, stopBtn, explainBtn,
+    openSqlBtn, sqlFile,
     h('button', { class: 'btn sm', onClick: () => saveCurrentQuery(tab) }, '保存'),
     h('button', { class: 'btn sm', onClick: () => openSavedQueries(tab.connId) }, '已保存'),
     h('span', { class: 'spacer' }),
@@ -1041,7 +1060,36 @@ function renderQueryResults(tab) {
     bodyEl.append(host);
     const grid = new Grid(host, { sortable: false, emptyText: '查询没有返回数据', onDetail: (row, col) => openCellDetail(tab, row, col) });
     tab.queryGrid = grid;
+    tab.currentRS = entry.rs;
     grid.setData({ columns: entry.rs.columns, rows: entry.rs.rows, pk: [] });
+    if (entry.rs.hasMore) {
+      // The server capped the result; offer the next page instead of leaving
+      // the user with a silently short table.
+      const more = h('button', { class: 'btn sm' }, '继续取下一页');
+      more.addEventListener('click', async () => {
+        more.disabled = true;
+        try {
+          const res = await withTabSession(tab, (sid) => apiPost('/api/query', {
+            session: sid, sql: entry.rs.statement, database: tab.db,
+            maxRows: S.settings.maxRows, offset: (entry.rs.offset || 0) + entry.rs.rowCount,
+          }));
+          const next = (res.results || [])[0];
+          if (next && next.rows) {
+            entry.rs.rows = entry.rs.rows.concat(next.rows);
+            entry.rs.rowCount = entry.rs.rows.length;
+            entry.rs.hasMore = !!next.hasMore;
+            entry.rs.offset = next.offset || entry.rs.offset;
+          } else {
+            entry.rs.hasMore = false;
+          }
+          renderQueryResults(tab);
+        } catch (err) {
+          toast(err.message, 'err', 6000);
+          more.disabled = false;
+        }
+      });
+      bodyEl.append(h('div', { class: 'pager' }, h('span', {}, `已显示 ${entry.rs.rowCount} 行，还有更多`), h('span', { class: 'spacer' }), more));
+    }
     if (entry.rs.truncated) {
       bodyEl.append(h('div', { class: 'pager' }, h('span', {}, `已显示前 ${entry.rs.rowCount} 行（达到上限），请增加最大行数或使用 LIMIT。`)));
     }
@@ -1303,7 +1351,19 @@ async function openCellDetail(tab, row, col) {
     if (text.trim().startsWith('{') || text.trim().startsWith('[')) {
       text = JSON.stringify(JSON.parse(text), null, 2);
     }
-  } catch { /* keep raw text */ }
+  } catch { /* keep the raw text when it is not valid JSON */ }
+  // Query results are capped at 1 MiB per cell; fetch the full value on demand.
+  if (tab.kind === 'query' && tab.currentRS && typeof values[col] === 'string' && values[col].endsWith('…')) {
+    try {
+      const res = await withTabSession(tab, (sid) => apiPost('/api/query/cell', {
+        session: sid, sql: tab.currentRS.statement, row, column,
+      }));
+      text = res.null ? '' : res.value;
+      meta = res.bytes ? `${formatBytes(res.bytes)} · full value` : '';
+    } catch (err) {
+      meta = `完整值读取失败：${err.message}（显示截断值）`;
+    }
+  }
   const title = `${tab.table || 'query'}.${column} · row ${row + 1}`;
   showDetailPanel(title, text || '(NULL)', meta);
 }
@@ -1450,7 +1510,9 @@ function renderTableData(tab) {
 
   const host = h('div', { style: { flex: '1', minHeight: '0' } });
   tab.contentEl.append(host);
-  const editable = r.primaryKey && r.primaryKey.length > 0 && r.type !== 'VIEW';
+  // r.readOnly is set by the server when the table has no primary key and no
+  // NOT NULL unique key, so editing would have no safe row identity.
+  const editable = !r.readOnly && r.primaryKey && r.primaryKey.length > 0 && r.type !== 'VIEW';
   const grid = new Grid(host, {
     sortable: true,
     emptyText: '没有行',
@@ -1482,6 +1544,29 @@ function renderTableData(tab) {
   tab.contentEl.append(buildPager(tab));
 }
 
+// Split an IN list on commas that are not inside double quotes, so a value
+// that itself contains a comma can still be filtered.
+function parseFilterValues(raw) {
+  const text = String(raw || '');
+  const out = [];
+  let buf = "";
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') { quoted = !quoted; continue; }
+    if (ch === ',' && !quoted) {
+      const v = buf.trim();
+      if (v) out.push(v);
+      buf = "";
+      continue;
+    }
+    buf += ch;
+  }
+  const last = buf.trim();
+  if (last) out.push(last);
+  return out;
+}
+
 function mysqlQuote(v) {
   return "'" + String(v).replaceAll('\\', '\\\\').replaceAll("'", "\\'") + "'";
 }
@@ -1498,7 +1583,8 @@ function effectiveTableSQL(tab) {
     if (op === 'is null' || op === 'is not null') {
       cond = `${col} ${op.toUpperCase()}`;
     } else if (op === 'in' || op === 'not in') {
-      const vals = String(x.value || '').split(',').map((v) => v.trim()).filter(Boolean).map(mysqlQuote);
+      const rawVals = Array.isArray(x.values) && x.values.length ? x.values : parseFilterValues(x.value);
+      const vals = rawVals.map(mysqlQuote);
       if (!vals.length) continue;
       cond = `${col} ${op.toUpperCase()} (${vals.join(', ')})`;
     } else if (op === 'between' || op === 'not between') {
@@ -1574,7 +1660,7 @@ function buildFilterEditor(tab) {
       const syncInputs = () => {
         value1.disabled = !needsValue(opSel.value);
         value2.classList.toggle('hidden', !['between', 'not between'].includes(opSel.value));
-        value1.placeholder = ['in', 'not in'].includes(opSel.value) ? '值1, 值2, …' : '值';
+        value1.placeholder = ['in', 'not in'].includes(opSel.value) ? '值1, 值2, "含,逗号"' : '值';
       };
       opSel.addEventListener('change', () => { f.op = opSel.value; syncInputs(); });
       syncInputs();
@@ -1626,13 +1712,17 @@ function buildFilterEditor(tab) {
         filters.push({ column: f.column, op: f.op, value: '', value2: '', connector: filters.length ? (f.connector === 'or' ? 'or' : 'and') : 'and' });
         continue;
       }
+      let inValues = null;
       if (['in', 'not in'].includes(f.op)) {
-        if (value.split(',').every((v) => !v.trim())) continue;
+        inValues = parseFilterValues(f.value);
+        if (!inValues.length) continue;
       } else if (['between', 'not between'].includes(f.op)) {
         if (!value && !value2) continue;
         if (!value || !value2) { toast(`条件「${f.column}」需要两个值`, 'warn', 2400); return; }
       } else if (!value) continue;
-      filters.push({ column: f.column, op: f.op, value: f.value || '', value2: f.value2 || '', connector: filters.length ? (f.connector === 'or' ? 'or' : 'and') : 'and' });
+      const entry = { column: f.column, op: f.op, value: f.value || '', value2: f.value2 || '', connector: filters.length ? (f.connector === 'or' ? 'or' : 'and') : 'and' };
+      if (inValues) entry.values = inValues;
+      filters.push(entry);
     }
     tab.filters = filters;
     tab.order = draft.order.filter((o) => o.column);
@@ -1702,6 +1792,9 @@ function buildPager(tab) {
   if (tab.filters.length) pager.append(h('span', { class: 'faint' }, `${tab.filters.length} 个筛选`));
   // Without a sort order or a primary key MySQL may return rows in any order,
   // so paging can repeat or skip rows. Say so instead of pretending otherwise.
+  if (r && r.readOnly && r.readOnlyReason) {
+    pager.append(h('span', { class: 'faint', title: r.readOnlyReason }, r.readOnlyReason));
+  }
   if (!(tab.order && tab.order.length) && !(r && r.primaryKey && r.primaryKey.length)) {
     pager.append(h('span', { class: 'faint', title: '无主键且未排序时，翻页顺序可能不稳定' }, '分页顺序不稳定'));
   }
@@ -1718,12 +1811,15 @@ async function updateCell(tab, row, col, value) {
     pk[key] = rowValues[idx] === null ? null : String(rowValues[idx]);
   }
   const column = r.columns[col].name;
+  const original = rowValues[col] === null || rowValues[col] === undefined ? null : String(rowValues[col]);
   const res = await withTabSession(tab, (sid) => apiPost('/api/rows/update', {
     session: sid,
     database: tab.db,
     table: tab.table,
     pk,
     changes: { [column]: value },
+    // Optimistic lock: refuse the write when the cell changed since load.
+    expected: { [column]: original },
   }));
   if (!res.affected) throw new Error('没有行被更新（数据可能已被修改）');
   toast('已更新 1 行', 'ok', 1400);
@@ -1969,12 +2065,23 @@ async function addRowDialog(tab) {
   const form = h('div', { class: 'form-grid' });
   const inputs = new Map();
   for (const c of cols) {
-    const input = h('input', { class: 'input', value: c.default ?? '', placeholder: c.nullable ? 'NULL' : '', spellcheck: 'false' });
-    inputs.set(c.name, input);
+    // Three states per column: let the database apply its default, write NULL,
+    // or send an explicit value. Pre-filling the default used to turn
+    // CURRENT_TIMESTAMP into a literal string.
+    const mode = h('select', { class: 'input', style: { width: 'auto', flex: '0 0 auto' } },
+      h('option', { value: 'default' }, '默认值'),
+      h('option', { value: 'null' }, 'NULL'),
+      h('option', { value: 'value' }, '输入值'));
+    const hasDefault = c.default !== null && c.default !== undefined;
+    mode.value = hasDefault ? 'default' : (c.nullable ? 'null' : 'value');
+    const input = h('input', { class: 'input', placeholder: hasDefault ? String(c.default) : (c.nullable ? 'NULL' : ''), spellcheck: 'false' });
+    input.disabled = mode.value !== 'value';
+    mode.addEventListener('change', () => { input.disabled = mode.value !== 'value'; if (!input.disabled) input.focus(); });
+    inputs.set(c.name, { mode, input });
     form.append(h('div', { class: 'field' + (c.dataType.includes('text') || c.dataType.includes('json') ? ' span2' : '') },
       h('label', { title: c.columnType }, c.name + ' · ' + c.dataType),
-      input,
-      h('span', { class: 'hint' }, (c.nullable ? 'NULL 允许' : 'NOT NULL') + (c.default !== null && c.default !== undefined ? ' · 默认 ' + c.default : '')),
+      h('div', { class: 'row', style: { display: 'flex', gap: '6px' } }, mode, input),
+      h('span', { class: 'hint' }, (c.nullable ? 'NULL 允许' : 'NOT NULL') + (hasDefault ? ' · 默认 ' + c.default : '')),
     ));
   }
   const m = openModal({ title: '插入行', subtitle: tab.db + '.' + tab.table, body: form, wide: true });
@@ -1983,11 +2090,10 @@ async function addRowDialog(tab) {
   cancel.addEventListener('click', () => m.close());
   save.addEventListener('click', async () => {
     const values = {};
-    for (const [name, input] of inputs) {
-      const col = cols.find((c) => c.name === name);
-      const raw = input.value;
-      if (raw === '' && col.default !== null && col.default !== undefined) continue;
-      values[name] = raw === '' && col.nullable ? null : raw;
+    for (const [name, ui] of inputs) {
+      const kind = ui.mode.value;
+      if (kind === 'default') continue; // omit the column so MySQL computes it
+      values[name] = kind === 'null' ? null : ui.input.value;
     }
     try {
       save.disabled = true;
@@ -2320,9 +2426,14 @@ function openMonitor() {
 function buildMonitorTab(tab) {
   const conn = connById(tab.connId);
   const root = h('div', { class: 'monitor' });
-  const auto = h('input', { type: 'checkbox' });
+  const interval = h('select', { title: '自动刷新间隔' },
+    h('option', { value: '0' }, '关闭自动刷新'),
+    h('option', { value: '5000' }, '每 5 秒刷新'),
+    h('option', { value: '15000' }, '每 15 秒刷新'));
+  interval.value = '5000';
   const refreshBtn = h('button', { class: 'btn sm', html: icon('refresh') + '<span>刷新</span>' });
   const cards = h('div', { class: 'monitor-cards' });
+  const notice = h('div', { class: 'faint', style: { display: 'none', margin: '0 12px 8px' } });
   const procPanel = h('div', { class: 'panel' });
   const statusPanel = h('div', { class: 'panel' });
   const varPanel = h('div', { class: 'panel' });
@@ -2331,40 +2442,74 @@ function buildMonitorTab(tab) {
       h('h2', {}, '服务器监控'),
       h('span', { class: 'conn-chip' }, h('span', { class: 'dot' }), conn?.name || 'MySQL'),
       h('span', { class: 'flex-1' }),
-      h('label', { class: 'faint', style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px' } }, auto, '每 5 秒自动刷新'),
+      interval,
       refreshBtn,
     ),
-    cards, procPanel, statusPanel, varPanel,
+    notice, cards, procPanel, statusPanel, varPanel,
   );
   tab.el.append(root);
 
   const load = async () => {
+    // Polling a hidden tab only wastes a connection and CPU.
+    if (document.hidden) return;
     try {
       const sid = await ensureTabSession(tab);
-      const [list, status] = await Promise.all([
+      const [proc, status] = await Promise.all([
         apiGet('/api/processlist?session=' + encodeURIComponent(sid)),
         apiGet('/api/status?session=' + encodeURIComponent(sid)),
       ]);
-      renderMonitor(tab, list, status, cards, procPanel, statusPanel, varPanel);
+      renderMonitor(tab, proc, status, cards, procPanel, statusPanel, varPanel, notice);
     } catch (err) {
       toast(err.message, 'err', 6000);
     }
   };
+  tab.reload = load;
   refreshBtn.addEventListener('click', load);
   let timer = null;
   const setTimer = () => {
     clearInterval(timer);
-    timer = auto.checked ? setInterval(load, 5000) : null;
+    const ms = Number(interval.value) || 0;
+    timer = ms > 0 ? setInterval(load, ms) : null;
   };
-  auto.addEventListener('change', setTimer);
-  tab.dispose = () => clearInterval(timer);
+  interval.addEventListener('change', setTimer);
+  const onVisible = () => { if (!document.hidden) load(); };
+  document.addEventListener('visibilitychange', onVisible);
+  tab.dispose = () => {
+    clearInterval(timer);
+    document.removeEventListener('visibilitychange', onVisible);
+  };
+  setTimer();
   load();
 }
 
-function renderMonitor(tab, list, status, cards, procPanel, statusPanel, varPanel) {
+function renderMonitor(tab, proc, status, cards, procPanel, statusPanel, varPanel, notice) {
+  const isArray = Array.isArray(proc);
+  const list = isArray ? proc : (proc?.processes || []);
+  const limited = !isArray && !!proc?.limited;
+  const reason = (!isArray && proc?.reason) || status?.reason || '';
+  if (notice) {
+    const text = limited ? reason : (status?.limited ? (status.reason || '已降级为会话级状态') : '');
+    notice.textContent = text;
+    notice.style.display = text ? '' : 'none';
+  }
   const map = Object.fromEntries((status.status || []).map((s) => [s.name, s.value]));
   const num = (k) => Number(map[k] || 0);
-  const qps = status.uptime ? (status.queries / status.uptime) : 0;
+
+  // Instant QPS from the delta between two polls; the lifetime average is kept
+  // as a separate label instead of pretending it is a rate.
+  const now = Date.now();
+  const prev = tab._qps;
+  let qps = status.uptime ? status.queries / status.uptime : 0;
+  let qpsLabel = '平均';
+  if (prev && now > prev.at && status.queries >= prev.queries) {
+    const dt = (now - prev.at) / 1000;
+    if (dt > 0.5) {
+      qps = (status.queries - prev.queries) / dt;
+      qpsLabel = '瞬时';
+    }
+  }
+  tab._qps = { queries: status.queries, at: now };
+
   const hit = num('Innodb_buffer_pool_read_requests') > 0
     ? (1 - num('Innodb_buffer_pool_reads') / num('Innodb_buffer_pool_read_requests')) * 100
     : 0;
@@ -2373,42 +2518,32 @@ function renderMonitor(tab, list, status, cards, procPanel, statusPanel, varPane
   const metric = (label, value, sub) => h('div', { class: 'metric' }, h('div', { class: 'label' }, label), h('div', { class: 'value' }, value), sub ? h('div', { class: 'sub' }, sub) : null);
   cards.append(
     metric('连接数', formatNumber(num('Threads_connected')), `运行中 ${formatNumber(num('Threads_running'))}`),
-    metric('查询/秒', qps.toFixed(1), `累计 ${formatNumber(status.queries)}`),
+    metric('查询/秒', qps.toFixed(1), `${qpsLabel} · 累计 ${formatNumber(status.queries)}`),
     metric('运行时间', uptime, `版本 ${tab.server?.version || '—'}`),
     metric('慢查询', formatNumber(num('Slow_queries')), 'Slow_queries'),
     metric('缓冲池命中', hit.toFixed(1) + '%', 'InnoDB buffer pool'),
     metric('流量', formatBytes(num('Bytes_received') + num('Bytes_sent')), `接收 ${formatBytes(num('Bytes_received'))}`),
   );
 
-  procPanel.innerHTML = '';
-  const phead = h('div', { class: 'panel-head' }, `进程列表 · ${list.length}`, h('span', { class: 'spacer' }));
-  procPanel.append(phead);
-  const pt = h('table', { class: 'mtable' });
-  pt.innerHTML = `<thead><tr><th>Id</th><th>用户</th><th>主机</th><th>数据库</th><th>命令</th><th class="num">时间</th><th>状态</th><th>SQL</th><th></th></tr></thead>
-    <tbody>${list.map((p) => `<tr>
-      <td class="mono">${p.id}</td><td>${escapeHtml(p.user)}</td><td class="mono">${escapeHtml(p.host)}</td>
-      <td>${escapeHtml(p.db || '')}</td><td>${escapeHtml(p.command)}</td>
-      <td class="num">${p.time}s</td><td class="dim">${escapeHtml(p.state || '')}</td>
-      <td class="sql" title="${escapeHtml(p.info || '')}">${escapeHtml(p.info || '')}</td>
-      <td><button class="btn ghost sm" data-kill="${p.id}" ${p.self ? 'disabled title="当前会话，不能终止"' : 'title="终止连接"'}>终止</button></td>
-    </tr>`).join('')}</tbody>`;
-  pt.querySelectorAll('[data-kill]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const id = Number(btn.dataset.kill);
-      const ok = await confirmDialog({ title: '终止连接', message: `确定终止连接 <code>${id}</code>？`, confirmText: '终止', danger: true });
-      if (!ok) return;
-      try {
-        await withTabSession(tab, (sid) => apiPost('/api/processlist/kill', { session: sid, id }));
-        toast('已发送 KILL', 'ok');
-        buildMonitorTabRefresh(tab);
-      } catch (err) { toast(err.message, 'err', 5000); }
-    });
-  });
-  procPanel.append(pt);
+  // Keyed update: rebuild only changed cells so scroll position and selection
+  // survive a 5s refresh.
+  let pt = procPanel.querySelector('table.mtable');
+  if (!pt) {
+    procPanel.innerHTML = '';
+    procPanel.append(h('div', { class: 'panel-head' }, h('span', {}, '进程列表'), h('span', { class: 'spacer' }), h('span', { class: 'proc-count faint' })));
+    pt = h('table', { class: 'mtable' });
+    pt.innerHTML = '<thead><tr><th>Id</th><th>用户</th><th>主机</th><th>数据库</th><th>命令</th><th class="num">时间</th><th>状态</th><th>SQL</th><th></th></tr></thead>';
+    pt.append(h('tbody'));
+    procPanel.append(pt);
+    // Table headers are built with innerHTML, so translate them explicitly.
+    translateTree(pt);
+  }
+  const countEl = procPanel.querySelector('.proc-count');
+  if (countEl) countEl.textContent = `${list.length}`;
+  renderProcessRows(tab, pt.querySelector('tbody'), list, limited);
 
-  const vars = Object.fromEntries((status.variables || []).map((v) => [v.name, v.value]));
   statusPanel.innerHTML = '';
-  statusPanel.append(h('div', { class: 'panel-head' }, '状态变量', h('span', { class: 'spacer' }), h('span', {}, 'GLOBAL STATUS')));
+  statusPanel.append(h('div', { class: 'panel-head' }, '状态变量', h('span', { class: 'spacer' }), h('span', {}, status.limited ? 'SESSION STATUS' : 'GLOBAL STATUS')));
   const sg = h('div', { class: 'kv-grid', style: { padding: '10px 12px' } });
   for (const s of status.status || []) sg.append(h('div', { class: 'kv-row' }, h('span', { class: 'k' }, s.name), h('span', { class: 'v' }, s.value)));
   statusPanel.append(sg);
@@ -2420,11 +2555,61 @@ function renderMonitor(tab, list, status, cards, procPanel, statusPanel, varPane
   varPanel.append(vg);
 }
 
+function renderProcessRows(tab, tbody, list, limited) {
+  if (!tbody) return;
+  const rows = tab._procRows || (tab._procRows = new Map());
+  const seen = new Set();
+  for (const p of list) {
+    seen.add(p.id);
+    let tr = rows.get(p.id);
+    if (!tr) {
+      tr = document.createElement('tr');
+      tr.innerHTML = '<td class="mono"></td><td></td><td class="mono"></td><td></td><td></td><td class="num"></td><td class="dim"></td><td class="sql"></td><td></td>';
+      rows.set(p.id, tr);
+      tbody.append(tr);
+    }
+    const cells = tr.children;
+    const set = (i, text, title) => {
+      if (cells[i].textContent !== text) cells[i].textContent = text;
+      if (title !== undefined && cells[i].title !== title) cells[i].title = title;
+    };
+    set(0, String(p.id));
+    set(1, p.user || '');
+    set(2, p.host || '');
+    set(3, p.db || '');
+    set(4, p.command || '');
+    set(5, `${p.time}s`);
+    set(6, p.state || '');
+    set(7, p.info || '', p.info || '');
+    let btn = cells[8].firstElementChild;
+    if (!btn) {
+      btn = h('button', { class: 'btn ghost sm' }, '终止');
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.dataset.kill);
+        const ok = await confirmDialog({ title: '终止连接', message: `确定终止连接 <code>${id}</code>？`, confirmText: '终止', danger: true });
+        if (!ok) return;
+        try {
+          await withTabSession(tab, (sid) => apiPost('/api/processlist/kill', { session: sid, id }));
+          toast('已发送 KILL', 'ok');
+          if (tab.reload) tab.reload();
+        } catch (err) { toast(err.message, 'err', 5000); }
+      });
+      cells[8].append(btn);
+    }
+    btn.dataset.kill = String(p.id);
+    btn.disabled = !!p.self || limited;
+    btn.title = p.self ? '当前会话，不能终止' : (limited ? '缺少 PROCESS 权限' : '终止连接');
+  }
+  for (const [id, tr] of rows) {
+    if (!seen.has(id)) {
+      tr.remove();
+      rows.delete(id);
+    }
+  }
+}
+
 function buildMonitorTabRefresh(tab) {
-  // Reload only the process list by triggering a click on the refresh button.
-  const root = tab.el.querySelector('.monitor');
-  const btn = root?.querySelector('.monitor-head .btn');
-  if (btn) btn.click();
+  if (typeof tab.reload === 'function') tab.reload();
 }
 
 function formatUptime(sec) {
@@ -2549,13 +2734,19 @@ function openConnectionDialog(conn = null) {
     h('option', { value: 'key' }, '私钥文件'),
     h('option', { value: 'agent' }, 'ssh-agent'));
   sshAuth.value = draft.ssh.auth || 'password';
-  const sshPassword = h('input', { class: 'input', type: 'password', placeholder: draft.ssh.hasPassword ? '已保存，留空保持不变' : 'SSH 密码 / 私钥口令' });
+  const sshPassword = h('input', { class: 'input', type: 'password', placeholder: draft.ssh.hasPassword ? '已保存，留空保持不变' : 'SSH 登录密码' });
   const sshKey = h('input', { class: 'input', value: draft.ssh.keyPath || '', placeholder: '~/.ssh/id_ed25519' });
+  // The key passphrase is separate from the login password and saved encrypted.
+  const sshPassphrase = h('input', { class: 'input', type: 'password', placeholder: draft.ssh.hasPassphrase ? '已保存，留空保持不变' : '私钥口令（可选）' });
+  const clearSSH = h('input', { type: 'checkbox' });
+  const ignoreHostKey = h('input', { type: 'checkbox', checked: !!draft.ssh.ignoreHostKey });
   const sshPassField = h('div', { class: 'field' }, h('label', {}, 'SSH 密码'), sshPassword);
   const sshKeyField = h('div', { class: 'field' }, h('label', {}, '私钥路径'), sshKey);
+  const sshPhraseField = h('div', { class: 'field' }, h('label', {}, '私钥口令'), sshPassphrase);
   const applyAuth = () => {
     sshPassField.classList.toggle('hidden', sshAuth.value === 'agent' || sshAuth.value === 'key');
     sshKeyField.classList.toggle('hidden', sshAuth.value !== 'key');
+    sshPhraseField.classList.toggle('hidden', sshAuth.value !== 'key');
   };
   sshAuth.addEventListener('change', applyAuth);
   applyAuth();
@@ -2566,8 +2757,11 @@ function openConnectionDialog(conn = null) {
     field('认证方式', sshAuth),
     sshPassField,
     sshKeyField,
+    sshPhraseField,
+    h('div', { class: 'field wide' }, h('label', { class: 'check' }, ignoreHostKey, h('span', {}, '忽略主机密钥校验（不推荐，仅用于密钥变更后的临时排查）'))),
+    h('div', { class: 'field wide' }, h('label', { class: 'check' }, clearSSH, h('span', {}, '清除已保存的 SSH 密码 / 私钥口令'))),
   ));
-  sshBody.append(h('p', { class: 'hint', style: { marginTop: '0' } }, '通过本地端口转发连接 MySQL；SSH 主机密钥在首次连接时自动信任。'));
+  sshBody.append(h('p', { class: 'hint', style: { marginTop: '0' } }, '通过本地端口转发连接 MySQL；主机密钥按 TOFU 记录在 ~/.navmini/known_hosts，变更会直接报错并显示两个指纹。'));
   const sshSection = h('div', { class: 'section' },
     h('div', { class: 'section-title' },
       h('span', {}, 'SSH 隧道'),
@@ -2595,10 +2789,14 @@ function openConnectionDialog(conn = null) {
         enabled: sshEnabled.checked, host: sshHost.value.trim(), port: Number(sshPort.value) || 22,
         user: sshUser.value.trim(), auth: sshAuth.value, keyPath: sshKey.value.trim(),
         hasPassword: !!draft.ssh.hasPassword,
+        hasPassphrase: !!draft.ssh.hasPassphrase,
+        ignoreHostKey: ignoreHostKey.checked,
       },
     };
     if (password.value) payload.password = password.value;
     if (sshPassword.value) payload.sshPassword = sshPassword.value;
+    if (sshPassphrase.value) payload.sshPassphrase = sshPassphrase.value;
+    if (clearSSH.checked) payload.clearSSHPassword = true;
     return payload;
   };
 
@@ -2735,6 +2933,8 @@ async function openSettings(section = 'general') {
   const maxRows = h('input', { class: 'input', type: 'number', value: S.settings.maxRows });
   const defaultSort = h('input', { type: 'checkbox' });
   defaultSort.checked = S.settings.defaultSort !== false;
+  const fullHistory = h('input', { type: 'checkbox' });
+  fullHistory.checked = !!S.settings.fullHistory;
 
   const bgPreview = h('div', { class: 'bg-preview' });
   const bgFile = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif', class: 'bg-file-input' });
@@ -2796,6 +2996,7 @@ async function openSettings(section = 'general') {
     field('每页行数', pageSize, '表数据浏览的默认分页大小'),
     field('查询最大行数', maxRows, '单次查询最多返回的行数'),
     h('div', { class: 'field wide' }, h('label', { class: 'check' }, defaultSort, h('span', {}, '默认按主键倒序（无主键不生效）'))),
+    h('div', { class: 'field wide' }, h('label', { class: 'check' }, fullHistory, h('span', {}, '历史记录保存完整 SQL（默认只存首行 + 摘要，避免敏感值落盘）'))),
     h('div', { class: 'field wide' }, h('label', {}, '背景图片'), bgPreview, h('div', { class: 'row gap-8' }, bgPick, bgClear), bgHint),
   );
 
@@ -2946,6 +3147,7 @@ async function openSettings(section = 'general') {
       maxRows: Math.max(10, Math.min(100000, Number(maxRows.value) || 1000)),
       background: bgName,
       defaultSort: defaultSort.checked,
+      fullHistory: fullHistory.checked,
     });
     try {
       await apiPost('/api/settings', S.settings);

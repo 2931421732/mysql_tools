@@ -2,10 +2,14 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -221,15 +225,21 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 	} else {
 		finalizeReply(r.Context(), sess, cfg, req.CurrentDatabase, &reply)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"reply": reply.Reply, "sql": reply.SQL, "kind": string(reply.Kind),
 		"risk": reply.Risk, "notes": reply.Notes, "blocked": reply.Blocked,
 		"blockReason": reply.BlockReason, "warnings": reply.Warnings, "plan": reply.Plan,
 		"usage": usage, "duration": time.Since(started).Milliseconds(),
 		"provider": profile.Provider, "protocol": profile.Protocol,
 		"mode": mode, "schemaTables": ctxInfo.SchemaTables, "schemaTruncated": ctxInfo.SchemaTruncated,
-		"contextChars": aiChars(ctxInfo.System), "contextTokens": aiEstimateTokens(aiChars(ctxInfo.System)),
-	})
+		"contextChars": aiChars(ctxInfo.System), "contextTokens": midTokens(ctxInfo.System),
+	}
+	if reply.SQL != "" {
+		// The execute endpoint accepts only SQL the model just produced: the
+		// token binds this exact statement to the current 10-minute window.
+		payload["sqlToken"] = s.signSQL(reply.SQL)
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func finalizeReply(ctx context.Context, sess *mysqlx.Session, cfg config.AIConfig, db string, reply *ai.Reply) {
@@ -275,7 +285,7 @@ func runInspect(ctx context.Context, sess *mysqlx.Session, db string, queries []
 		if !limitRe.MatchString(q) {
 			q += " LIMIT 50"
 		}
-		results, err := sess.Run(ctx, "", db, q, 50)
+		results, err := sess.Run(ctx, "", db, q, 50, 0)
 		if err != nil {
 			continue
 		}
@@ -324,7 +334,7 @@ func explainPlan(ctx context.Context, sess *mysqlx.Session, db, sql string) []ai
 	if strings.HasPrefix(upper, "SHOW") || strings.HasPrefix(upper, "EXPLAIN") || strings.HasPrefix(upper, "DESC") {
 		return nil
 	}
-	results, err := sess.Run(ctx, "", db, "EXPLAIN FORMAT=TRADITIONAL "+sql, 200)
+	results, err := sess.Run(ctx, "", db, "EXPLAIN FORMAT=TRADITIONAL "+sql, 200, 0)
 	if err != nil || len(results) == 0 {
 		return nil
 	}
@@ -359,6 +369,7 @@ func (s *Server) handleAIExecute(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Session   string `json:"session"`
 		SQL       string `json:"sql"`
+		SQLToken  string `json:"sqlToken"`
 		Database  string `json:"database"`
 		Confirmed bool   `json:"confirmed"`
 	}
@@ -392,12 +403,16 @@ func (s *Server) handleAIExecute(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, fmt.Errorf("写操作需要确认"))
 		return
 	}
+	if req.SQLToken == "" || !s.verifySQLToken(req.SQL, req.SQLToken) {
+		fail(w, http.StatusForbidden, fmt.Errorf("SQL 校验失败：请让助手重新生成后再执行"))
+		return
+	}
 	if sess == nil {
 		fail(w, http.StatusBadRequest, fmt.Errorf("session is required"))
 		return
 	}
 	started := time.Now()
-	results, runErr := sess.Run(r.Context(), "", req.Database, req.SQL, s.store.GetSettings().MaxRows)
+	results, runErr := sess.Run(r.Context(), "", req.Database, req.SQL, s.store.GetSettings().MaxRows, 0)
 	elapsed := time.Since(started).Milliseconds()
 	var rows int
 	for _, rs := range results {
@@ -421,6 +436,28 @@ func timeUntil(ctx context.Context) time.Duration {
 		return time.Hour
 	}
 	return time.Until(dl)
+}
+
+// signSQL binds a generated statement to the current 10-minute window.
+func (s *Server) signSQL(sql string) string {
+	win := strconv.FormatInt(time.Now().Unix()/600, 10)
+	sum := sha256.Sum256([]byte(s.token + "\x00" + sql + "\x00" + win))
+	return hex.EncodeToString(sum[:])[:32]
+}
+
+// verifySQLToken accepts the current window and the previous one, so a card
+// generated just before the boundary still executes.
+func (s *Server) verifySQLToken(sql, token string) bool {
+	now := time.Now().Unix() / 600
+	for _, w := range []int64{now, now - 1} {
+		win := strconv.FormatInt(w, 10)
+		sum := sha256.Sum256([]byte(s.token + "\x00" + sql + "\x00" + win))
+		want := hex.EncodeToString(sum[:])[:32]
+		if subtle.ConstantTimeCompare([]byte(want), []byte(token)) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleAIModels(w http.ResponseWriter, r *http.Request) {

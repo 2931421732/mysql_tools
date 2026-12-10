@@ -3,7 +3,6 @@ package mysqlx
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 )
@@ -21,21 +20,26 @@ type BackupResult struct {
 	DurationMS int64  `json:"durationMs"`
 }
 
-var backupNameRe = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
-
-// BackupTable copies a table inside its own schema. "full" creates the target
-// with LIKE (indexes/engine preserved; foreign keys are not copied by MySQL)
-// and then inserts every row.
+// BackupTable copies a table into the same schema or into db.table. "full"
+// creates the target with LIKE (indexes/engine preserved; foreign keys are not
+// copied by MySQL) and then inserts every row. Names are validated against
+// information_schema instead of a character whitelist, so quoted identifiers
+// and unicode table names work too.
 func (s *Session) BackupTable(ctx context.Context, req BackupRequest) (*BackupResult, error) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 
-	target := strings.TrimSpace(req.Target)
-	if !backupNameRe.MatchString(target) {
-		return nil, fmt.Errorf("invalid backup table name %q (letters, digits, underscore; max 64)", req.Target)
+	targetDB, target, err := splitTarget(req.Database, req.Target)
+	if err != nil {
+		return nil, err
 	}
-	if target == req.Table {
+	if targetDB == req.Database && target == req.Table {
 		return nil, fmt.Errorf("backup target must differ from the source table")
+	}
+	if ok, err := s.schemaExists(ctx, targetDB); err != nil {
+		return nil, err
+	} else if !ok {
+		return nil, fmt.Errorf("backup target schema %s does not exist", targetDB)
 	}
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
@@ -51,7 +55,7 @@ func (s *Session) BackupTable(ctx context.Context, req BackupRequest) (*BackupRe
 	if !exists {
 		return nil, fmt.Errorf("table %s.%s does not exist", req.Database, req.Table)
 	}
-	targetExists, err := s.tableExists(ctx, req.Database, target)
+	targetExists, err := s.tableExists(ctx, targetDB, target)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +65,7 @@ func (s *Session) BackupTable(ctx context.Context, req BackupRequest) (*BackupRe
 		if targetExists {
 			return nil, fmt.Errorf("backup target %s already exists", target)
 		}
-		sqlText := "CREATE TABLE " + QuoteIdent(req.Database) + "." + QuoteIdent(target) +
+		sqlText := "CREATE TABLE " + QuoteIdent(targetDB) + "." + QuoteIdent(target) +
 			" LIKE " + QuoteIdent(req.Database) + "." + QuoteIdent(req.Table)
 		if _, err := s.conn.ExecContext(ctx, sqlText); err != nil {
 			return nil, fmt.Errorf("create backup table: %w", err)
@@ -88,12 +92,12 @@ func (s *Session) BackupTable(ctx context.Context, req BackupRequest) (*BackupRe
 			return nil, fmt.Errorf("table has no insertable columns")
 		}
 		selectList := strings.Join(names, ", ")
-		sqlText := "INSERT INTO " + QuoteIdent(req.Database) + "." + QuoteIdent(target) +
+		sqlText := "INSERT INTO " + QuoteIdent(targetDB) + "." + QuoteIdent(target) +
 			" (" + selectList + ") SELECT " + selectList + " FROM " + QuoteIdent(req.Database) + "." + QuoteIdent(req.Table)
 		res, err := s.conn.ExecContext(ctx, sqlText)
 		if err != nil {
 			if created {
-				_, _ = s.conn.ExecContext(context.Background(), "DROP TABLE IF EXISTS "+QuoteIdent(req.Database)+"."+QuoteIdent(target))
+				_, _ = s.conn.ExecContext(context.Background(), "DROP TABLE IF EXISTS "+QuoteIdent(targetDB)+"."+QuoteIdent(target))
 			}
 			return nil, fmt.Errorf("copy rows: %w", err)
 		}
@@ -102,6 +106,29 @@ func (s *Session) BackupTable(ctx context.Context, req BackupRequest) (*BackupRe
 	}
 	result.DurationMS = time.Since(start).Milliseconds()
 	return result, nil
+}
+
+// splitTarget parses "table" or "db.table".
+func splitTarget(defaultDB, raw string) (string, string, error) {
+	target := strings.TrimSpace(raw)
+	if target == "" {
+		return "", "", fmt.Errorf("backup target is required")
+	}
+	db := defaultDB
+	if i := strings.IndexByte(target, '.'); i > 0 {
+		db, target = strings.TrimSpace(target[:i]), strings.TrimSpace(target[i+1:])
+	}
+	if db == "" || target == "" || len(target) > 64 || len(db) > 64 {
+		return "", "", fmt.Errorf("invalid backup target %q (use table or db.table)", raw)
+	}
+	return db, target, nil
+}
+
+func (s *Session) schemaExists(ctx context.Context, db string) (bool, error) {
+	var n int
+	err := s.conn.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?`, db).Scan(&n)
+	return n > 0, err
 }
 
 func (s *Session) tableExists(ctx context.Context, db, table string) (bool, error) {
