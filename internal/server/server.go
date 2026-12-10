@@ -38,6 +38,7 @@ func (s *Server) Handler() http.Handler {
 
 	routes := map[string]http.HandlerFunc{
 		"/api/ping":                      s.handlePing,
+		"/api/health":                    s.handleHealth,
 		"/api/state":                     s.handleState,
 		"/api/settings":                  s.handleSettings,
 		"/api/connections/save":          s.handleSaveConnection,
@@ -177,15 +178,27 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, page)
 }
 
+// errSessionExpired is returned when a session id no longer resolves, usually
+// because the idle reaper closed it. Clients reconnect on the stable code
+// rather than on the message text.
+var errSessionExpired = errors.New("session not found or closed")
+
+// errSessionRequired reports a request that forgot to send a session id.
+var errSessionRequired = errors.New("session is required")
+
+func failCode(w http.ResponseWriter, status int, code string, err error) {
+	writeJSON(w, status, map[string]any{"error": err.Error(), "code": code})
+}
+
 func (s *Server) sessionFromQuery(w http.ResponseWriter, r *http.Request) (*mysqlx.Session, bool) {
 	id := r.URL.Query().Get("session")
 	if id == "" {
-		fail(w, http.StatusBadRequest, errors.New("session is required"))
+		failCode(w, http.StatusBadRequest, "SESSION_REQUIRED", errSessionRequired)
 		return nil, false
 	}
 	sess, found := s.mgr.Get(id)
 	if !found {
-		fail(w, http.StatusBadRequest, errors.New("session not found or closed"))
+		failCode(w, http.StatusConflict, "SESSION_EXPIRED", errSessionExpired)
 		return nil, false
 	}
 	return sess, true
@@ -193,15 +206,26 @@ func (s *Server) sessionFromQuery(w http.ResponseWriter, r *http.Request) (*mysq
 
 func sessionByID(s *Server, w http.ResponseWriter, id string) (*mysqlx.Session, bool) {
 	if id == "" {
-		fail(w, http.StatusBadRequest, errors.New("session is required"))
+		failCode(w, http.StatusBadRequest, "SESSION_REQUIRED", errSessionRequired)
 		return nil, false
 	}
 	sess, found := s.mgr.Get(id)
 	if !found {
-		fail(w, http.StatusBadRequest, errors.New("session not found or closed"))
+		failCode(w, http.StatusConflict, "SESSION_EXPIRED", errSessionExpired)
 		return nil, false
 	}
 	return sess, true
+}
+
+// handleHealth is a cheap liveness probe that needs no session and no token
+// data, so external tooling can check the process without scraping logs.
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"version": s.version,
+		"uptime":  time.Since(s.started).Seconds(),
+		"home":    s.store.Home(),
+	})
 }
 
 func decodeJSON(r *http.Request, v any) error {

@@ -381,16 +381,27 @@ func (s *Session) Run(ctx context.Context, queryID, database, text string, maxRo
 	}
 
 	results := make([]ResultSet, 0, len(stmts))
+	seq := 0
 	for idx, stmt := range stmts {
 		start := time.Now()
-		rs, err := s.runOne(runCtx, stmt, maxRows)
-		rs.Index = idx + 1
-		rs.Statement = stmt
-		rs.DurationMS = time.Since(start).Milliseconds()
+		batch, err := s.runOne(runCtx, stmt, maxRows)
+		elapsed := time.Since(start).Milliseconds()
+		// A statement can yield more than one result set (CALL, or a batch
+		// executed through a multi-statement driver). Index every result set
+		// consecutively so the UI gets one tab per set.
+		for i := range batch {
+			seq++
+			batch[i].Index = seq
+			batch[i].Statement = stmt
+			batch[i].DurationMS = elapsed
+			if len(batch) > 1 && batch[i].Message == "" {
+				batch[i].Message = fmt.Sprintf("result set %d of %d", i+1, len(batch))
+			}
+		}
+		results = append(results, batch...)
 		if err != nil {
 			return results, fmt.Errorf("statement %d: %w", idx+1, err)
 		}
-		results = append(results, rs)
 	}
 	return results, nil
 }
@@ -399,31 +410,34 @@ func (s *Session) Run(ctx context.Context, queryID, database, text string, maxRo
 // session's connection (and any transaction state) survives the cancel.
 func (s *Session) Cancel(queryID string) bool {
 	s.mu.Lock()
-	cancel, ok := s.cancels[queryID]
+	_, ok := s.cancels[queryID]
 	connID := s.info.ConnectionID
 	admin := s.admin
 	s.mu.Unlock()
 	if !ok {
 		return false
 	}
-	if admin != nil && connID > 0 {
-		ctx, done := context.WithTimeout(context.Background(), 5*time.Second)
-		defer done()
-		if _, err := admin.ExecContext(ctx, fmt.Sprintf("KILL QUERY %d", connID)); err == nil {
-			return true
-		}
+	// Cancelling through context.Cancel would make the driver drop the
+	// socket, losing an open transaction. Without a usable server-side thread
+	// id the honest answer is "cannot stop it", not a silent teardown.
+	if admin == nil || connID <= 0 {
+		return false
 	}
-	cancel()
+	ctx, done := context.WithTimeout(context.Background(), 5*time.Second)
+	defer done()
+	if _, err := admin.ExecContext(ctx, fmt.Sprintf("KILL QUERY %d", connID)); err != nil {
+		return false
+	}
 	return true
 }
 
-func (s *Session) runOne(ctx context.Context, stmt string, maxRows int) (ResultSet, error) {
+func (s *Session) runOne(ctx context.Context, stmt string, maxRows int) ([]ResultSet, error) {
 	if IsReadStatement(stmt) {
 		return s.queryOne(ctx, stmt, maxRows)
 	}
 	res, err := s.conn.ExecContext(ctx, stmt)
 	if err != nil {
-		return ResultSet{}, err
+		return nil, err
 	}
 	affected, _ := res.RowsAffected()
 	lastID, _ := res.LastInsertId()
@@ -431,35 +445,47 @@ func (s *Session) runOne(ctx context.Context, stmt string, maxRows int) (ResultS
 	if lastID > 0 {
 		msg += fmt.Sprintf(", last insert id %d", lastID)
 	}
-	return ResultSet{
+	return []ResultSet{{
 		Affected:     affected,
 		LastInsertID: lastID,
 		Message:      msg,
-	}, nil
+	}}, nil
 }
 
-func (s *Session) queryOne(ctx context.Context, stmt string, maxRows int) (ResultSet, error) {
+// queryOne runs a statement that returns rows. CALL and similar statements can
+// return several result sets; every one of them is collected instead of being
+// overwritten by the next NextResultSet iteration.
+func (s *Session) queryOne(ctx context.Context, stmt string, maxRows int) ([]ResultSet, error) {
 	rows, err := s.conn.QueryContext(ctx, stmt)
 	if err != nil {
-		return ResultSet{}, err
+		return nil, err
 	}
 	defer rows.Close()
 
-	rs := ResultSet{}
+	var out []ResultSet
 	for {
 		columns, data, truncated, err := scanRows(rows, maxRows)
 		if err != nil {
-			return rs, err
+			return out, err
 		}
-		rs.Columns = columns
-		rs.Rows = data
-		rs.RowCount = len(data)
-		rs.Truncated = truncated
+		// Result sets without columns (the empty set a stored procedure can
+		// emit before its real output) carry nothing worth displaying.
+		if len(columns) > 0 {
+			out = append(out, ResultSet{
+				Columns:   columns,
+				Rows:      data,
+				RowCount:  len(data),
+				Truncated: truncated,
+			})
+		}
 		if !rows.NextResultSet() {
 			break
 		}
 	}
-	return rs, nil
+	if len(out) == 0 {
+		out = append(out, ResultSet{Message: "0 row(s) returned"})
+	}
+	return out, nil
 }
 
 func nonZero(v, fallback int) int {

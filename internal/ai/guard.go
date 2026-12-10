@@ -1,10 +1,19 @@
 package ai
 
 import (
+	"regexp"
 	"strings"
 
 	"navmini/internal/mysqlx"
 )
+
+// writeWordRe matches write keywords on word boundaries; a plain substring
+// search used to fire on column names such as updated_at or deleted_at.
+var writeWordRe = regexp.MustCompile(`(?i)\b(DELETE|UPDATE|INSERT|REPLACE)\b`)
+
+// dangerousFnRe catches read-looking statements that can exfiltrate files or
+// stall the server.
+var dangerousFnRe = regexp.MustCompile(`(?i)\b(LOAD_FILE|SLEEP|BENCHMARK|GET_LOCK|RELEASE_LOCK|MASTER_POS_WAIT|WAIT_FOR_EXECUTED_GTID_SET)\s*\(`)
 
 type Kind string
 
@@ -56,7 +65,9 @@ func Classify(sql string) (Kind, string) {
 	}
 	stmt := strings.TrimSpace(stmts[0])
 	body := stripLeadingComments(stmt)
-	upper := strings.ToUpper(body)
+	// Blank out literals and comments before keyword matching: a column named
+	// updated_at, or the string 'delete', must not change the verdict.
+	upper := strings.ToUpper(stripLiterals(body))
 	word := strings.ToUpper(firstWord(body))
 
 	switch word {
@@ -70,9 +81,12 @@ func Classify(sql string) (Kind, string) {
 		if strings.Contains(upper, "FOR UPDATE") || strings.Contains(upper, "LOCK IN SHARE MODE") {
 			return KindModify, "SELECT ... FOR UPDATE 会加锁，按修改权限处理"
 		}
+		if dangerousFnRe.MatchString(upper) {
+			return KindBlocked, "禁止使用可读文件或阻塞服务器的函数（LOAD_FILE / SLEEP / BENCHMARK / GET_LOCK）"
+		}
 		return KindRead, ""
 	case "WITH":
-		if containsAnyWord(upper, "DELETE", "UPDATE", "INSERT", "REPLACE") {
+		if writeWordRe.MatchString(upper) {
 			return KindBlocked, "WITH 中不允许包含写语句"
 		}
 		return KindRead, ""
@@ -89,13 +103,53 @@ func Classify(sql string) (Kind, string) {
 	}
 }
 
-func containsAnyWord(s string, words ...string) bool {
-	for _, w := range words {
-		if strings.Contains(s, w) {
-			return true
+// stripLiterals replaces string literals and comments with spaces so keyword
+// scanning sees only real SQL tokens.
+func stripLiterals(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	n := len(s)
+	for i := 0; i < n; {
+		c := s[i]
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			q := c
+			b.WriteByte(' ')
+			i++
+			for i < n {
+				if s[i] == '\\' && q != '`' && i+1 < n {
+					i += 2
+					continue
+				}
+				if s[i] == q {
+					if i+1 < n && s[i+1] == q {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			b.WriteByte(' ')
+		case c == '#' || (c == '-' && i+1 < n && s[i+1] == '-'):
+			for i < n && s[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < n && s[i+1] == '*':
+			i += 2
+			for i+1 < n && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			}
+		default:
+			b.WriteByte(c)
+			i++
 		}
 	}
-	return false
+	return b.String()
 }
 
 func stripLeadingComments(s string) string {

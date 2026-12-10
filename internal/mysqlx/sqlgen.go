@@ -2,6 +2,7 @@ package mysqlx
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -42,6 +43,11 @@ func (s *Session) RowSQL(ctx context.Context, req RowSQLRequest) (string, error)
 		names := make([]string, 0, len(cols))
 		values := make([]string, 0, len(cols))
 		for _, c := range cols {
+			// Generated columns cannot be written; MySQL rejects the statement
+			// with ERROR 3105.
+			if c.Generated {
+				continue
+			}
 			v, ok := req.Values[c.Name]
 			if !ok {
 				continue
@@ -74,7 +80,7 @@ func (s *Session) RowSQL(ctx context.Context, req RowSQLRequest) (string, error)
 		}
 		sets := make([]string, 0, len(req.Values))
 		for _, c := range cols {
-			if containsString(pk, c.Name) {
+			if c.Generated || containsString(pk, c.Name) {
 				continue
 			}
 			v, ok := req.Values[c.Name]
@@ -106,12 +112,13 @@ func sqlLiteral(col TableColumn, value *string) string {
 		}
 	}
 	if col.Binary {
-		if len(raw) > 2 && (strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X")) {
-			if _, err := strconv.ParseUint(raw[2:], 16, 64); err == nil || isHex(raw[2:]) {
-				return raw
-			}
+		// Grid cells arrive hex-encoded ("0x00ff"); dump rows arrive as raw
+		// bytes. Encode the bytes instead of falling back to an empty X''
+		// literal, which silently dropped BLOB/VARBINARY data on restore.
+		if len(raw) > 2 && (strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X")) && isHexDigits(raw[2:]) {
+			return raw
 		}
-		return "X'" + strings.ToLower(hexOrEmpty(raw)) + "'"
+		return "0x" + hex.EncodeToString([]byte(raw))
 	}
 	return quoteSQLString(raw)
 }
@@ -160,6 +167,68 @@ func hexOrEmpty(s string) string {
 		return s[2:]
 	}
 	return ""
+}
+
+func isHexDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f', c >= 'A' && c <= 'F':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// FormatSQL renders a parameterized statement with its arguments inlined. The
+// result is what the user is shown as the "effective" SQL, so it uses the same
+// predicate structure (and parentheses) as the statement that really runs.
+func FormatSQL(sqlText string, args []any) string {
+	if len(args) == 0 {
+		return sqlText
+	}
+	var b strings.Builder
+	b.Grow(len(sqlText) + 16*len(args))
+	next := 0
+	for i := 0; i < len(sqlText); i++ {
+		if sqlText[i] == '?' && next < len(args) {
+			b.WriteString(sqlArgLiteral(args[next]))
+			next++
+			continue
+		}
+		b.WriteByte(sqlText[i])
+	}
+	return b.String()
+}
+
+func sqlArgLiteral(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return "NULL"
+	case string:
+		return quoteSQLString(t)
+	case []byte:
+		return "0x" + hex.EncodeToString(t)
+	case bool:
+		if t {
+			return "1"
+		}
+		return "0"
+	case int:
+		return strconv.Itoa(t)
+	case int32:
+		return strconv.FormatInt(int64(t), 10)
+	case int64:
+		return strconv.FormatInt(t, 10)
+	case float64:
+		return strconv.FormatFloat(t, 'g', -1, 64)
+	default:
+		return quoteSQLString(fmt.Sprint(v))
+	}
 }
 
 func containsString(list []string, v string) bool {

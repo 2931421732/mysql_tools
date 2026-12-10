@@ -22,7 +22,7 @@ import (
 	"navmini/internal/server"
 )
 
-var version = "0.7.1"
+var version = "0.8.0"
 
 func main() {
 	listen := flag.String("listen", "127.0.0.1:0", "listen address (host:port; port 0 picks a free port)")
@@ -99,7 +99,8 @@ func main() {
 		mgr.CloseAll()
 	}()
 
-	log.Printf("NavMini %s listening on %s (config %s)", version, url, store.Home())
+	// Never log the token: the URL on stdout is for the desktop shell only.
+	log.Printf("NavMini %s listening on http://%s:%d/ (config %s)", version, host, addr.Port, store.Home())
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("serve: %v", err)
 	}

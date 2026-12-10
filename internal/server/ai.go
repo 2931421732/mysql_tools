@@ -201,7 +201,7 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 	reply := ai.ParseReply(content)
 	// One controlled read-only inspection round: the model may ask for up to
 	// two SELECTs (LIMIT 50), whose results are fed back before the final SQL.
-	if sess != nil && mode == "query" && reply.SQL == "" && len(reply.Inspect) > 0 {
+	if sess != nil && mode == "query" && reply.SQL == "" && len(reply.Inspect) > 0 && timeUntil(ctx) > 15*time.Second {
 		probeText, used := runInspect(r.Context(), sess, req.CurrentDatabase, reply.Inspect)
 		if used > 0 {
 			messages = append(messages, ai.Message{Role: "assistant", Content: content})
@@ -392,6 +392,10 @@ func (s *Server) handleAIExecute(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, fmt.Errorf("写操作需要确认"))
 		return
 	}
+	if sess == nil {
+		fail(w, http.StatusBadRequest, fmt.Errorf("session is required"))
+		return
+	}
 	started := time.Now()
 	results, runErr := sess.Run(r.Context(), "", req.Database, req.SQL, s.store.GetSettings().MaxRows)
 	elapsed := time.Since(started).Milliseconds()
@@ -408,6 +412,15 @@ func (s *Server) handleAIExecute(w http.ResponseWriter, r *http.Request) {
 		payload["error"] = runErr.Error()
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+// timeUntil reports the remaining budget of ctx, or zero when it has none.
+func timeUntil(ctx context.Context) time.Duration {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return time.Hour
+	}
+	return time.Until(dl)
 }
 
 func (s *Server) handleAIModels(w http.ResponseWriter, r *http.Request) {

@@ -294,7 +294,7 @@ var ncxAliases = map[string][]string{
 	"sshport":  {"sshport", "ssh_port"},
 	"sshuser":  {"sshuser", "ssh_user", "sshusername", "ssh_username"},
 	"sshpass":  {"sshpassword", "ssh_password", "sshpass"},
-	"sshkey":   {"ssh_privatekey", "sshprivatekey", "privatekey", "keypath"},
+	"sshkey":   {"ssh_privatekey", "sshprivatekey", "privatekey", "keypath", "ssh_key", "identityfile", "sshkeyfile", "keyfile"},
 	"sshauth":  {"ssh_authenmethod", "sshauthenmethod", "sshauth"},
 }
 

@@ -12,6 +12,10 @@ import (
 	"time"
 )
 
+// exportRowLimit caps a streaming CSV export; reaching it is reported in the
+// file itself instead of silently dropping the remainder.
+const exportRowLimit = 500000
+
 type RowFilter struct {
 	Column    string `json:"column"`
 	Op        string `json:"op"`
@@ -46,6 +50,11 @@ type RowsResult struct {
 	Type       string   `json:"type"`
 	Engine     string   `json:"engine"`
 	Comment    string   `json:"comment"`
+	// EffectiveSQL is the exact statement the server ran, with the filters,
+	// ordering and paging applied. The UI shows this instead of re-implementing
+	// the predicate builder in JavaScript, where the parentheses used to differ
+	// from what the backend executed.
+	EffectiveSQL string `json:"effectiveSql"`
 }
 
 type UpdateRowRequest struct {
@@ -130,6 +139,10 @@ func (s *Session) Rows(ctx context.Context, req RowsRequest) (*RowsResult, error
 		PrimaryKey: pk,
 		Truncated:  truncated,
 		DurationMS: time.Since(start).Milliseconds(),
+		// Report the statement that actually ran; the frontend must not rebuild
+		// the predicate itself, because a hand-built copy can nest AND/OR
+		// differently and then query something else than what it displays.
+		EffectiveSQL: FormatSQL(sqlText, qargs),
 	}
 	_ = s.conn.QueryRowContext(ctx,
 		`SELECT TABLE_TYPE, IFNULL(ENGINE,''), IFNULL(TABLE_COMMENT,'')
@@ -181,6 +194,12 @@ func (s *Session) UpdateRow(ctx context.Context, req UpdateRowRequest) (int64, e
 	for name, val := range req.Changes {
 		if _, ok := colMap[name]; !ok {
 			return 0, fmt.Errorf("unknown column %q", name)
+		}
+		// Rewriting a primary key through the grid is ambiguous (the WHERE
+		// clause still uses the old value), so it is only allowed through the
+		// generated-SQL flow.
+		if containsString(pk, name) {
+			return 0, fmt.Errorf("primary key column %q cannot be edited in the grid; generate the SQL instead", name)
 		}
 		sets = append(sets, QuoteIdent(name)+"=?")
 		args = append(args, nullableString(val))
@@ -288,7 +307,8 @@ func (s *Session) ExportTable(ctx context.Context, req RowsRequest, w io.Writer)
 	if err != nil {
 		return 0, err
 	}
-	sqlText := "SELECT * FROM " + QuoteIdent(req.Database) + "." + QuoteIdent(req.Table) + where + order + " LIMIT 500000"
+	sqlText := "SELECT * FROM " + QuoteIdent(req.Database) + "." + QuoteIdent(req.Table) + where + order +
+		fmt.Sprintf(" LIMIT %d", exportRowLimit)
 	rows, err := s.conn.QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return 0, err
@@ -329,6 +349,10 @@ func (s *Session) ExportTable(ctx context.Context, req RowsRequest, w io.Writer)
 			return count, err
 		}
 		count++
+	}
+	if count >= exportRowLimit {
+		// Never let a truncated export look complete.
+		_ = cw.Write([]string{fmt.Sprintf("-- truncated at %d rows", exportRowLimit)})
 	}
 	cw.Flush()
 	if err := cw.Error(); err != nil {

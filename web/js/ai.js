@@ -457,8 +457,11 @@ async function executeAI(r, btn, resultEl) {
   btn.disabled = true;
   btn.textContent = '执行中…';
   try {
+    // The server rejects an execute request without a session; make sure one
+    // is open instead of sending an empty id.
+    const sid = await ensureSession();
     const res = await apiPost('/api/ai/execute', {
-      session: live.sessionId,
+      session: sid,
       database: firstDb(),
       sql: r.sql,
       confirmed: r.kind !== 'read',
@@ -484,11 +487,7 @@ function confirmWrite(r) {
       h('pre', { class: 'ai-sql-code' }, r.sql),
       h('label', { class: 'ai-confirm-check' }, check, ' 我已核对 SQL，确认执行'),
     );
-    refreshModels.addEventListener('click', loadModels);
-  baseURL.addEventListener('change', loadModels);
-  key.addEventListener('change', loadModels);
-  loadModels();
-  const cancel = h('button', { class: 'btn' }, '取消');
+    const cancel = h('button', { class: 'btn' }, '取消');
     const run = h('button', { class: 'btn danger', disabled: true }, '确认执行');
     check.addEventListener('change', () => { run.disabled = !check.checked; });
     cancel.addEventListener('click', () => { finish(false); m.close(); });

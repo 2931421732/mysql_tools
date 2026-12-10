@@ -180,6 +180,9 @@ async function ensureTabSession(tab) {
 }
 
 function isStaleSession(err) {
+  // The server tags expired sessions with a stable code; the message check
+  // stays as a fallback for older builds and driver-level errors.
+  if (err && (err.code === 'SESSION_EXPIRED' || err.code === 'SESSION_REQUIRED')) return true;
   const msg = (err && err.message) || '';
   return /session not found|session is closed|bad connection|invalid connection|connection is already closed/i.test(msg);
 }
@@ -989,8 +992,12 @@ async function executeSQL(tab, sql) {
 async function cancelQuery(tab) {
   if (!tab.running || !tab.sessionId || !tab.queryId) return;
   try {
-    await apiPost('/api/query/cancel', { session: tab.sessionId, queryId: tab.queryId });
-    toast('已请求取消查询', 'info', 2200);
+    const res = await apiPost('/api/query/cancel', { session: tab.sessionId, queryId: tab.queryId });
+    if (res && res.cancelled === false) {
+      toast('无法取消：会话没有可用的线程 ID，请等待查询结束或重连', 'warn', 5000);
+    } else {
+      toast('已请求取消查询', 'info', 2200);
+    }
   } catch (err) {
     toast(err.message, 'err', 4000);
   }
@@ -1285,7 +1292,7 @@ async function openCellDetail(tab, row, col) {
       pk[key] = r.rows[row]?.[idx] === null ? null : String(r.rows[row]?.[idx]);
     }
     try {
-      const res = await apiPost('/api/cell', { session: tab.sessionId, database: tab.db, table: tab.table, column, pk });
+      const res = await withTabSession(tab, (sid) => apiPost('/api/cell', { session: sid, database: tab.db, table: tab.table, column, pk }));
       text = res.null ? '' : res.value;
       meta = res.bytes ? `${formatBytes(res.bytes)} · full value` : '';
     } catch (err) {
@@ -1517,7 +1524,9 @@ function effectiveTableSQL(tab) {
 
 function buildQueryLine(tab) {
   if (!tab.db || !tab.table) return null;
-  const sql = effectiveTableSQL(tab);
+  // Prefer the statement the server actually ran: the local builder below can
+  // nest AND/OR differently, so a copied preview would not match the result.
+  const sql = tab.rowsData?.effectiveSql || effectiveTableSQL(tab);
   return h('div', { class: 'query-line' },
     h('span', { class: 'ql-label' }, 'SQL'),
     h('span', { class: 'ql-text', title: sql }, sql),
@@ -1663,9 +1672,39 @@ function buildPager(tab) {
   sizeSel.value = String(tab.pageSize);
   sizeSel.addEventListener('change', () => { tab.pageSize = Number(sizeSel.value); tab.page = 0; loadTableRows(tab); });
   pager.append(prev, next);
+  // COUNT(*) is opt-in: on a huge table it can take seconds. The button keeps
+  // the first paint fast while still making the real total reachable.
+  const countBtn = h('button', { class: 'btn ghost sm', title: '统计过滤后的总行数' }, '统计总数');
+  countBtn.addEventListener('click', async () => {
+    countBtn.disabled = true;
+    countBtn.textContent = '统计中…';
+    try {
+      const res = await withTabSession(tab, (sid) => apiPost('/api/rows', {
+        session: sid, database: tab.db, table: tab.table, limit: 1, offset: 0,
+        orderBy: [], filters: tab.filters || [], count: true, defaultSort: false,
+      }));
+      if (res.total === null || res.total === undefined) {
+        toast('统计超时，请稍后再试', 'warn', 4000);
+      } else {
+        tab.total = res.total;
+        renderTableContent(tab);
+      }
+    } catch (err) {
+      toast(err.message, 'err', 5000);
+    } finally {
+      countBtn.disabled = false;
+      countBtn.textContent = '统计总数';
+    }
+  });
+  pager.append(countBtn);
   pager.append(h('span', {}, `${shown ? formatNumber(offset + 1) : 0}–${formatNumber(offset + shown)}${tab.total !== undefined && tab.total !== null ? ' / ' + formatNumber(tab.total) : ''}`));
   pager.append(h('span', { class: 'spacer' }));
   if (tab.filters.length) pager.append(h('span', { class: 'faint' }, `${tab.filters.length} 个筛选`));
+  // Without a sort order or a primary key MySQL may return rows in any order,
+  // so paging can repeat or skip rows. Say so instead of pretending otherwise.
+  if (!(tab.order && tab.order.length) && !(r && r.primaryKey && r.primaryKey.length)) {
+    pager.append(h('span', { class: 'faint', title: '无主键且未排序时，翻页顺序可能不稳定' }, '分页顺序不稳定'));
+  }
   pager.append(h('span', { class: 'faint' }, formatMs(r?.durationMs) + ' · '), sizeSel);
   return pager;
 }
@@ -1679,13 +1718,13 @@ async function updateCell(tab, row, col, value) {
     pk[key] = rowValues[idx] === null ? null : String(rowValues[idx]);
   }
   const column = r.columns[col].name;
-  const res = await apiPost('/api/rows/update', {
-    session: tab.sessionId,
+  const res = await withTabSession(tab, (sid) => apiPost('/api/rows/update', {
+    session: sid,
     database: tab.db,
     table: tab.table,
     pk,
     changes: { [column]: value },
-  });
+  }));
   if (!res.affected) throw new Error('没有行被更新（数据可能已被修改）');
   toast('已更新 1 行', 'ok', 1400);
 }
@@ -1707,7 +1746,7 @@ async function deleteRow(tab, row) {
   });
   if (!ok) return;
   try {
-    const res = await apiPost('/api/rows/delete', { session: tab.sessionId, database: tab.db, table: tab.table, pk });
+    const res = await withTabSession(tab, (sid) => apiPost('/api/rows/delete', { session: sid, database: tab.db, table: tab.table, pk }));
     toast(`已删除 ${res.affected} 行`, 'ok');
     if (tab.rowsData.rows.length === 1 && tab.page > 0) tab.page--;
     loadTableRows(tab);
@@ -1952,7 +1991,7 @@ async function addRowDialog(tab) {
     }
     try {
       save.disabled = true;
-      const res = await apiPost('/api/rows/insert', { session: tab.sessionId, database: tab.db, table: tab.table, values });
+      const res = await withTabSession(tab, (sid) => apiPost('/api/rows/insert', { session: sid, database: tab.db, table: tab.table, values }));
       toast('已插入 1 行' + (res.insertId ? '（id=' + res.insertId + '）' : ''), 'ok');
       m.close();
       loadTableRows(tab);
@@ -2351,7 +2390,7 @@ function renderMonitor(tab, list, status, cards, procPanel, statusPanel, varPane
       <td>${escapeHtml(p.db || '')}</td><td>${escapeHtml(p.command)}</td>
       <td class="num">${p.time}s</td><td class="dim">${escapeHtml(p.state || '')}</td>
       <td class="sql" title="${escapeHtml(p.info || '')}">${escapeHtml(p.info || '')}</td>
-      <td><button class="btn ghost sm" data-kill="${p.id}" title="终止连接">终止</button></td>
+      <td><button class="btn ghost sm" data-kill="${p.id}" ${p.self ? 'disabled title="当前会话，不能终止"' : 'title="终止连接"'}>终止</button></td>
     </tr>`).join('')}</tbody>`;
   pt.querySelectorAll('[data-kill]').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -2359,7 +2398,7 @@ function renderMonitor(tab, list, status, cards, procPanel, statusPanel, varPane
       const ok = await confirmDialog({ title: '终止连接', message: `确定终止连接 <code>${id}</code>？`, confirmText: '终止', danger: true });
       if (!ok) return;
       try {
-        await apiPost('/api/processlist/kill', { session: tab.sessionId, id });
+        await withTabSession(tab, (sid) => apiPost('/api/processlist/kill', { session: sid, id }));
         toast('已发送 KILL', 'ok');
         buildMonitorTabRefresh(tab);
       } catch (err) { toast(err.message, 'err', 5000); }

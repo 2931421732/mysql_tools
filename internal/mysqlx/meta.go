@@ -91,6 +91,9 @@ type Process struct {
 	Time    int64  `json:"time"`
 	State   string `json:"state"`
 	Info    string `json:"info"`
+	// Self marks the thread this session runs on, so the UI can refuse to
+	// kill the connection that is showing the list.
+	Self bool `json:"self"`
 }
 
 type KV struct {
@@ -188,7 +191,9 @@ func (s *Session) columns(ctx context.Context, db, table string) ([]TableColumn,
 			nullable string
 			def      sql.NullString
 		)
-		if err := rows.Scan(&c.Position, &c.Name, &c.DataType, &c.ColumnType, &nullable, &def,
+		// The SELECT lists COLUMN_TYPE before DATA_TYPE; scanning them in the
+		// wrong order silently swapped the two fields.
+		if err := rows.Scan(&c.Position, &c.Name, &c.ColumnType, &c.DataType, &nullable, &def,
 			&c.Key, &c.Extra, &c.Comment, &c.Charset, &c.Collation, &c.CharacterL, &c.Fractional); err != nil {
 			return nil, err
 		}
@@ -197,7 +202,7 @@ func (s *Session) columns(ctx context.Context, db, table string) ([]TableColumn,
 			v := def.String
 			c.Default = &v
 		}
-		base := strings.ToUpper(c.ColumnType)
+		base := baseType(c.ColumnType)
 		c.Binary = isBinaryType(base)
 		c.Numeric = isNumericType(base)
 		c.PrimaryKey = c.Key == "PRI"
@@ -378,11 +383,27 @@ func (s *Session) TableDetail(ctx context.Context, db, table string) (*TableDeta
 	return &d, nil
 }
 
-func (s *Session) Processlist(ctx context.Context) ([]Process, error) {
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
+// adminConn is the auxiliary connection used for monitoring, cancellation and
+// kills. Falling back to the pinned connection keeps old behaviour working,
+// but when the pool exists these calls no longer queue behind a long query.
+type execQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
 
-	rows, err := s.conn.QueryContext(ctx, "SHOW FULL PROCESSLIST")
+func (s *Session) adminConn() execQuerier {
+	if s.admin != nil {
+		return s.admin
+	}
+	return s.conn
+}
+
+func (s *Session) Processlist(ctx context.Context) ([]Process, error) {
+	s.mu.Lock()
+	selfID := s.info.ConnectionID
+	s.mu.Unlock()
+
+	rows, err := s.adminConn().QueryContext(ctx, "SHOW FULL PROCESSLIST")
 	if err != nil {
 		return nil, err
 	}
@@ -408,9 +429,7 @@ func (s *Session) Processlist(ctx context.Context) ([]Process, error) {
 		}
 		fmt.Sscanf(values[0].String, "%d", &p.ID)
 		fmt.Sscanf(values[5].String, "%d", &p.Time)
-		if p.State == "" {
-			p.State = ""
-		}
+		p.Self = selfID > 0 && p.ID == selfID
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -420,9 +439,13 @@ func (s *Session) Kill(ctx context.Context, id int64) error {
 	if id <= 0 {
 		return fmt.Errorf("invalid process id")
 	}
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
-	_, err := s.conn.ExecContext(ctx, fmt.Sprintf("KILL %d", id))
+	s.mu.Lock()
+	selfID := s.info.ConnectionID
+	s.mu.Unlock()
+	if selfID > 0 && id == selfID {
+		return fmt.Errorf("refusing to kill the connection this session runs on")
+	}
+	_, err := s.adminConn().ExecContext(ctx, fmt.Sprintf("KILL %d", id))
 	return err
 }
 

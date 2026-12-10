@@ -30,6 +30,14 @@ func textArchiveEntry(name string) bool {
 	return ext == "" || strings.EqualFold(filepath.Base(name), "Dockerfile") || strings.EqualFold(filepath.Base(name), "Makefile")
 }
 
+// Archive extraction is bounded in total: a small zip can expand into
+// gigabytes, so entries and bytes are capped before anything is read.
+const (
+	archiveMaxEntries    = 500
+	archiveMaxTotalBytes = 16 << 20
+	archiveMaxFileBytes  = 2 << 20
+)
+
 type archiveEntry struct {
 	Name string
 	Size int64
@@ -43,12 +51,17 @@ func readZipArchive(data []byte) ([]archiveEntry, error) {
 		return nil, err
 	}
 	out := make([]archiveEntry, 0)
+	var total int64
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || len(out) >= 2000 {
+		if f.FileInfo().IsDir() {
 			continue
 		}
+		if len(out) >= archiveMaxEntries || total >= archiveMaxTotalBytes {
+			break
+		}
 		e := archiveEntry{Name: f.Name, Size: int64(f.UncompressedSize64)}
-		if e.Size > 2<<20 || !textArchiveEntry(f.Name) {
+		total += e.Size
+		if e.Size > archiveMaxFileBytes || !textArchiveEntry(f.Name) {
 			out = append(out, e)
 			continue
 		}
@@ -58,7 +71,7 @@ func readZipArchive(data []byte) ([]archiveEntry, error) {
 			out = append(out, e)
 			continue
 		}
-		e.Data, e.Err = io.ReadAll(io.LimitReader(rc, 2<<20+1))
+		e.Data, e.Err = io.ReadAll(io.LimitReader(rc, archiveMaxFileBytes+1))
 		rc.Close()
 		out = append(out, e)
 	}
@@ -77,6 +90,7 @@ func readTarArchive(data []byte, gz bool) ([]archiveEntry, error) {
 	}
 	tr := tar.NewReader(r)
 	out := make([]archiveEntry, 0)
+	var total int64
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -85,15 +99,19 @@ func readTarArchive(data []byte, gz bool) ([]archiveEntry, error) {
 		if err != nil {
 			return out, err
 		}
-		if h.FileInfo().IsDir() || len(out) >= 2000 {
+		if h.FileInfo().IsDir() {
 			continue
 		}
+		if len(out) >= archiveMaxEntries || total >= archiveMaxTotalBytes {
+			break
+		}
 		e := archiveEntry{Name: h.Name, Size: h.Size}
-		if h.Size > 2<<20 || !textArchiveEntry(h.Name) {
+		total += e.Size
+		if h.Size > archiveMaxFileBytes || !textArchiveEntry(h.Name) {
 			out = append(out, e)
 			continue
 		}
-		e.Data, e.Err = io.ReadAll(io.LimitReader(tr, 2<<20+1))
+		e.Data, e.Err = io.ReadAll(io.LimitReader(tr, archiveMaxFileBytes+1))
 		out = append(out, e)
 	}
 	return out, nil

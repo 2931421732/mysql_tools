@@ -23,6 +23,16 @@ func TestClassify(t *testing.T) {
 		{"CALL p()", KindBlocked},
 		{"SET GLOBAL max_connections=1", KindBlocked},
 		{"EXPLAIN ANALYZE SELECT * FROM t", KindBlocked},
+		// Column names that contain a write keyword must not be misread as
+		// write statements (the old substring match did exactly that).
+		{"WITH x AS (SELECT updated_at FROM t) SELECT * FROM x", KindRead},
+		{"SELECT deleted_at, created_at FROM t", KindRead},
+		{"SELECT 'please update me' AS note", KindRead},
+		// Read-looking statements that can read files or stall the server.
+		{"SELECT LOAD_FILE('/etc/passwd')", KindBlocked},
+		{"SELECT SLEEP(30)", KindBlocked},
+		{"SELECT BENCHMARK(1000000, MD5('x'))", KindBlocked},
+		{"SELECT GET_LOCK('a', 10)", KindBlocked},
 	}
 	for _, c := range cases {
 		kind, reason := Classify(c.sql)

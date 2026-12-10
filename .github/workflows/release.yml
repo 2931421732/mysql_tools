@@ -14,23 +14,49 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch release assets from Gitee
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+
+      # Windows artifacts are cross-compiled here (CGO disabled), so a release
+      # no longer depends on a manual build plus a Gitee upload.
+      - name: Build Windows artifacts
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
-          mkdir -p dist
-          base="https://gitee.com/hgy_imust/mysql_tools/releases/download/${TAG}"
-          for f in \
-            "NavMini-${VERSION}-macos-arm64.dmg" \
-            "NavMini-${VERSION}-windows-amd64.exe" \
-            "NavMini-${VERSION}-windows-amd64.zip" \
-            "SHA256SUMS"; do
-            echo "downloading $f"
-            curl -fL --retry 3 --retry-delay 2 -o "dist/$f" "$base/$f"
-          done
-          ls -lh dist
+          export GOFLAGS=-mod=vendor CGO_ENABLED=0
+          mkdir -p dist/release
+          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o cmd/navmini-windows/server.exe ./cmd/navmini
+          go build -trimpath -ldflags "-s -w -H=windowsgui" \
+            -o "dist/release/NavMini-${VERSION}-windows-amd64.exe" ./cmd/navmini-windows
+          rm -f cmd/navmini-windows/server.exe
+          (cd dist/release && zip -q "NavMini-${VERSION}-windows-amd64.zip" "NavMini-${VERSION}-windows-amd64.exe")
+
+      # The macOS app needs a Mac to build; take the DMG from Gitee when it is
+      # already published there for this tag, and never fail the release if not.
+      - name: Optional macOS asset from Gitee
+        continue-on-error: true
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          DMG="dist/release/NavMini-${VERSION}-macos-arm64.dmg"
+          if ! curl -fL --retry 2 --retry-delay 2 -o "$DMG" \
+            "https://gitee.com/hgy_imust/mysql_tools/releases/download/${TAG}/NavMini-${VERSION}-macos-arm64.dmg"; then
+            echo "no macOS asset for ${TAG}; skipping"
+            rm -f "$DMG"
+          fi
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist/release
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Create GitHub release
         env:
@@ -38,11 +64,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          VERSION="${TAG#v}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" dist/release/* --clobber
           else
-            gh release create "$TAG" dist/* \
+            gh release create "$TAG" dist/release/* \
               --title "NavMini ${TAG}" \
               --notes-file "docs/release-notes-${TAG}.md"
           fi

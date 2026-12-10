@@ -32,6 +32,11 @@ func (s *Session) ExportTableXLSX(ctx context.Context, req RowsRequest, includeS
 		return 0, err
 	}
 	query := "SELECT * FROM " + QuoteIdent(req.Database) + "." + QuoteIdent(req.Table) + where + order + " LIMIT 500000"
+	if includeSQL {
+		// The SQL sheet must describe the exported rows, filters included; the
+		// caller usually has no SQL text for a table export.
+		sqlText = FormatSQL(query, args)
+	}
 	rows, err := s.conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return 0, err

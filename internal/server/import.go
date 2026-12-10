@@ -35,7 +35,48 @@ type importStore struct {
 func newImportStore() *importStore {
 	dir := filepath.Join(os.TempDir(), "navmini-imports")
 	_ = os.MkdirAll(dir, 0o700)
-	return &importStore{dir: dir, files: map[string]importFile{}}
+	st := &importStore{dir: dir, files: map[string]importFile{}}
+	// Uploads are written to a temp directory; without a janitor they stay
+	// there until the next upload happens to trigger cleanup.
+	st.sweepDir()
+	go func() {
+		t := time.NewTicker(30 * time.Minute)
+		defer t.Stop()
+		for range t.C {
+			st.cleanup()
+			st.sweepDir()
+		}
+	}()
+	return st
+}
+
+// sweepDir deletes files in the upload directory that no live upload refers
+// to. Leftovers happen after a crash, because the map starts empty.
+func (s *importStore) sweepDir() {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	live := make(map[string]bool, len(s.files))
+	for _, f := range s.files {
+		live[f.path] = true
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		p := filepath.Join(s.dir, e.Name())
+		if live[p] {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || time.Since(info.ModTime()) < 30*time.Minute {
+			continue
+		}
+		_ = os.Remove(p)
+	}
 }
 
 func importID() string {
@@ -498,8 +539,10 @@ func suggestMapping(headers []string, cols []mysqlx.TableColumn) map[string]stri
 }
 
 func importValue(c mysqlx.TableColumn, raw string) (any, error) {
-	raw = strings.TrimSpace(raw)
-	empty := raw == ""
+	// Only the emptiness check trims: the payload is written verbatim so a
+	// CHAR/VARCHAR value keeps its leading and trailing spaces.
+	trimmed := strings.TrimSpace(raw)
+	empty := trimmed == ""
 	if empty {
 		if c.Nullable || c.AutoIncr {
 			return nil, nil
@@ -523,7 +566,7 @@ func importValue(c mysqlx.TableColumn, raw string) (any, error) {
 		return "", nil
 	}
 	if isDateDataType(c.DataType) {
-		t, err := parseImportTime(raw)
+		t, err := parseImportTime(trimmed)
 		if err != nil {
 			return nil, err
 		}

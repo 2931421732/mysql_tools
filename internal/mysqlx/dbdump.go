@@ -3,10 +3,15 @@ package mysqlx
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 )
+
+// viewDefinerRe matches the DEFINER=`user`@`host` clause of SHOW CREATE VIEW.
+var viewDefinerRe = regexp.MustCompile("(?i)\\s+DEFINER\\s*=\\s*\\S+")
 
 type DatabaseExportRequest struct {
 	Database   string   `json:"database"`
@@ -57,7 +62,10 @@ func (s *Session) ExportDatabaseSQL(ctx context.Context, req DatabaseExportReque
 		_, err := io.WriteString(w, s)
 		return err
 	}
-	if err := write("SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n\n"); err != nil {
+	header := "SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n\n" +
+		"CREATE DATABASE IF NOT EXISTS " + QuoteIdent(req.Database) + ";\n" +
+		"USE " + QuoteIdent(req.Database) + ";\n\n"
+	if err := write(header); err != nil {
 		return count, err
 	}
 	for _, o := range objects {
@@ -65,6 +73,12 @@ func (s *Session) ExportDatabaseSQL(ctx context.Context, req DatabaseExportReque
 		ddl, err := s.showCreate(ctx, req.Database, o.name, isView)
 		if err != nil {
 			return count, err
+		}
+		if isView {
+			// A DEFINER that does not exist on the target instance makes the
+			// restore fail; without the clause the view is owned by the
+			// restoring user.
+			ddl = viewDefinerRe.ReplaceAllString(ddl, "")
 		}
 		if isView {
 			if err := write("DROP VIEW IF EXISTS " + QuoteIdent(req.Database) + "." + QuoteIdent(o.name) + ";\n"); err != nil {
@@ -125,19 +139,31 @@ func (s *Session) showCreate(ctx context.Context, db, table string, view bool) (
 }
 
 func (s *Session) dumpTableData(ctx context.Context, db, table string, w io.Writer) (int64, error) {
-	cols, err := s.columns(ctx, db, table)
+	all, err := s.columns(ctx, db, table)
 	if err != nil {
 		return 0, err
 	}
-	rows, err := s.conn.QueryContext(ctx, "SELECT * FROM "+QuoteIdent(db)+"."+QuoteIdent(table))
-	if err != nil {
-		return 0, err
+	// Generated columns are computed by the server; writing them makes the
+	// restore fail with ERROR 3105, so they are left out of the INSERT and of
+	// the projection (an explicit column list keeps the values aligned).
+	cols := make([]TableColumn, 0, len(all))
+	for _, c := range all {
+		if !c.Generated {
+			cols = append(cols, c)
+		}
 	}
-	defer rows.Close()
 	names := make([]string, len(cols))
 	for i, c := range cols {
 		names[i] = QuoteIdent(c.Name)
 	}
+	if len(cols) == 0 {
+		return 0, nil
+	}
+	rows, err := s.conn.QueryContext(ctx, "SELECT "+strings.Join(names, ",")+" FROM "+QuoteIdent(db)+"."+QuoteIdent(table))
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
 	prefix := "INSERT INTO " + QuoteIdent(db) + "." + QuoteIdent(table) + " (" + strings.Join(names, ",") + ") VALUES\n"
 	values := make([]sql.RawBytes, len(cols))
 	ptrs := make([]any, len(cols))
@@ -172,9 +198,14 @@ func (s *Session) dumpTableData(ctx context.Context, db, table string, w io.Writ
 				batch.WriteString(",")
 			}
 			val := values[i]
-			if val == nil {
+			switch {
+			case val == nil:
 				batch.WriteString("NULL")
-			} else {
+			case cols[i].Binary:
+				// Raw bytes: emit them as a hex literal so BLOB / VARBINARY
+				// values survive the round trip.
+				batch.WriteString("0x" + hex.EncodeToString(val))
+			default:
 				v := string(val)
 				batch.WriteString(sqlLiteral(cols[i], &v))
 			}

@@ -18,7 +18,13 @@ export async function api(path, { method = 'GET', body, raw = false } = {}) {
   } catch {
     data = { error: res.statusText || 'invalid response' };
   }
-  if (!res.ok) throw new Error(data && data.error ? data.error : res.statusText);
+  if (!res.ok) {
+    const err = new Error(data && data.error ? data.error : res.statusText);
+    // Keep the stable error code so callers do not have to match message text.
+    if (data && data.code) err.code = data.code;
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 

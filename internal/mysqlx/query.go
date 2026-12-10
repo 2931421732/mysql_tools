@@ -83,8 +83,23 @@ func EncodeCell(raw sql.RawBytes, col Column) any {
 	return s
 }
 
+// baseType normalizes a MySQL type name to its base form: it drops the
+// length/precision suffix and the UNSIGNED / ZEROFILL modifiers. Both
+// DATA_TYPE ("varbinary") and COLUMN_TYPE ("varbinary(255)") therefore map to
+// the same value, so the table grid and the query editor agree on a column's
+// nature.
+func baseType(t string) string {
+	t = strings.ToUpper(strings.TrimSpace(t))
+	if i := strings.IndexByte(t, '('); i >= 0 {
+		t = t[:i]
+	}
+	t = strings.ReplaceAll(t, "UNSIGNED", "")
+	t = strings.ReplaceAll(t, "ZEROFILL", "")
+	return strings.TrimSpace(t)
+}
+
 func isBinaryType(t string) bool {
-	switch t {
+	switch baseType(t) {
 	case "BINARY", "VARBINARY", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB",
 		"GEOMETRY", "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING",
 		"MULTIPOLYGON", "GEOMETRYCOLLECTION":
@@ -94,10 +109,7 @@ func isBinaryType(t string) bool {
 }
 
 func isNumericType(t string) bool {
-	t = strings.ReplaceAll(t, "UNSIGNED", "")
-	t = strings.ReplaceAll(t, "ZEROFILL", "")
-	t = strings.TrimSpace(t)
-	switch t {
+	switch baseType(t) {
 	case "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT",
 		"DECIMAL", "NUMERIC", "FLOAT", "DOUBLE", "REAL", "BIT", "YEAR":
 		return true

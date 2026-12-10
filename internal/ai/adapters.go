@@ -20,10 +20,13 @@ type ChatClient interface {
 // NewProviderClient returns the protocol adapter for a resolved profile.
 func NewProviderClient(p ProviderProfile) ChatClient {
 	switch p.Protocol {
+	// The HTTP timeout must exceed the server-side context deadline (100s),
+	// otherwise the transport gives up first and the user sees a generic
+	// "connection reset" instead of "request timed out".
 	case "anthropic-messages":
-		return &AnthropicClient{Profile: p, HTTPClient: &http.Client{Timeout: 90 * time.Second}}
+		return &AnthropicClient{Profile: p, HTTPClient: &http.Client{Timeout: 120 * time.Second}}
 	case "openai-responses":
-		return &ResponsesClient{Profile: p, HTTPClient: &http.Client{Timeout: 90 * time.Second}}
+		return &ResponsesClient{Profile: p, HTTPClient: &http.Client{Timeout: 120 * time.Second}}
 	default:
 		return NewClient(p.BaseURL, p.APIKey, p.Model)
 	}

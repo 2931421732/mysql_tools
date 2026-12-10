@@ -21,6 +21,45 @@ type ProviderProfile struct {
 	ConfigPath string
 }
 
+// maxLocalConfigBytes caps how much of a local config file is read.
+const maxLocalConfigBytes = 1 << 20
+
+// safeLocalPath rejects any path outside the user home directory. The detect
+// endpoints take a user-supplied path, so without this check they would read
+// arbitrary files.
+func safeLocalPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	full, err := filepath.Abs(expandPath(p))
+	if err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(home, full)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return full
+}
+
+// readConfigFile reads a local config with a size cap so a huge or special
+// file cannot stall the request.
+func readConfigFile(path string) ([]byte, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() > maxLocalConfigBytes {
+		return nil, fmt.Errorf("本地配置文件超过 1 MB，已拒绝读取")
+	}
+	return os.ReadFile(path)
+}
+
 func normalizeProvider(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
 	case "claude", "claude-code", "claudecode":
@@ -86,6 +125,8 @@ func existingDir(paths ...string) string {
 // DetectLocal resolves a provider from local configuration. It never returns
 // secrets in errors and only reads files; it does not modify Claude/Codex config.
 func DetectLocal(provider, localPath string) (ProviderProfile, error) {
+	// A caller-supplied path must stay inside the home directory.
+	localPath = safeLocalPath(localPath)
 	switch normalizeProvider(provider) {
 	case "claude-code":
 		return detectClaude(localPath)
@@ -121,7 +162,7 @@ func detectClaude(localPath string) (ProviderProfile, error) {
 	if path == "" {
 		return ProviderProfile{}, fmt.Errorf("未找到 Claude Code 配置（~/.claude/settings.json）")
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readConfigFile(path)
 	if err != nil {
 		return ProviderProfile{}, err
 	}
@@ -171,7 +212,7 @@ func detectCodex(localPath string) (ProviderProfile, error) {
 			candidates = append(candidates, lp)
 		}
 	}
-	if ch := strings.TrimSpace(os.Getenv("CODEX_HOME")); ch != "" {
+	if ch := safeLocalPath(os.Getenv("CODEX_HOME")); ch != "" {
 		candidates = append(candidates, filepath.Join(ch, "config.toml"))
 	}
 	candidates = append(candidates, filepath.Join(home, ".codex", "config.toml"))
@@ -179,7 +220,7 @@ func detectCodex(localPath string) (ProviderProfile, error) {
 	if path == "" {
 		return ProviderProfile{}, fmt.Errorf("未找到 Codex 配置（~/.codex/config.toml）")
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readConfigFile(path)
 	if err != nil {
 		return ProviderProfile{}, err
 	}
