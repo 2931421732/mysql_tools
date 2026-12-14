@@ -37,20 +37,20 @@ type Connection struct {
 	SSH       SSHConfig `json:"ssh"`
 	// Clear* flags let the client remove a stored secret explicitly, since an
 	// empty password otherwise means "keep the saved one".
-	ClearPassword     bool `json:"-"`
-	ClearSSHPassword  bool `json:"-"`
-	ClearSSHPassphrase bool `json:"-"`
-	Remark    string    `json:"remark"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	ClearPassword      bool      `json:"-"`
+	ClearSSHPassword   bool      `json:"-"`
+	ClearSSHPassphrase bool      `json:"-"`
+	Remark             string    `json:"remark"`
+	CreatedAt          time.Time `json:"createdAt"`
+	UpdatedAt          time.Time `json:"updatedAt"`
 }
 
 type SSHConfig struct {
-	Enabled     bool   `json:"enabled"`
-	Host        string `json:"host"`
-	Port        int    `json:"port"`
-	User        string `json:"user"`
-	Auth        string `json:"auth"` // password | key | agent
+	Enabled bool   `json:"enabled"`
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+	User    string `json:"user"`
+	Auth    string `json:"auth"` // password | key | agent
 	KeyPath string `json:"keyPath"`
 	// Passphrase unlocks an encrypted private key; it is separate from the SSH
 	// login password and is encrypted at rest like the password.
@@ -88,21 +88,22 @@ func (c Connection) Clone() Connection {
 
 type storedConnection struct {
 	Connection
-	PasswordEnc       string `json:"passwordEnc,omitempty"`
-	SSHPasswordEnc    string `json:"sshPasswordEnc,omitempty"`
-	SSHPassphraseEnc  string `json:"sshPassphraseEnc,omitempty"`
+	PasswordEnc      string `json:"passwordEnc,omitempty"`
+	SSHPasswordEnc   string `json:"sshPasswordEnc,omitempty"`
+	SSHPassphraseEnc string `json:"sshPassphraseEnc,omitempty"`
 }
 
 // Settings holds UI preferences that survive restarts.
 type Settings struct {
-	Theme       string `json:"theme"`
-	Language    string `json:"language"` // en | zh
-	PageSize    int    `json:"pageSize"`
-	MaxRows     int    `json:"maxRows"`
-	FontSize    int    `json:"fontSize"`    // editor font size
-	FontFamily  string `json:"fontFamily"`  // system | mono | serif
-	Background  string `json:"background"`  // stored image filename, empty = none
-	DefaultSort bool   `json:"defaultSort"` // order by primary key DESC when no explicit sort
+	Theme            string `json:"theme"`
+	Language         string `json:"language"` // en | zh
+	PageSize         int    `json:"pageSize"`
+	MaxRows          int    `json:"maxRows"`
+	FontSize         int    `json:"fontSize"`         // editor font size
+	FontFamily       string `json:"fontFamily"`       // system | mono | serif
+	Background       string `json:"background"`       // stored image filename, empty = none
+	DefaultSort      bool   `json:"defaultSort"`      // order by primary key DESC when no explicit sort
+	DBBrowserOnClick bool   `json:"dbBrowserOnClick"` // open the table browser when clicking a database
 	// FullHistory keeps complete SQL text in history.json. Off by default so
 	// INSERT values and personal data are not written to disk; only the first
 	// line plus a digest is stored then.
@@ -110,7 +111,7 @@ type Settings struct {
 }
 
 func DefaultSettings() Settings {
-	return Settings{Theme: "dark", Language: "en", PageSize: 200, MaxRows: 1000, FontSize: 13, FontFamily: "system", DefaultSort: true}
+	return Settings{Theme: "dark", Language: "en", PageSize: 200, MaxRows: 1000, FontSize: 13, FontFamily: "system", DefaultSort: true, DBBrowserOnClick: true}
 }
 
 // SavedQuery is a user-named SQL snippet scoped to a connection endpoint.
@@ -543,6 +544,9 @@ func (s *Store) loadSettings() error {
 	if err := json.Unmarshal(raw, &probe); err == nil {
 		if _, ok := probe["defaultSort"]; ok {
 			s.settings.DefaultSort = v.DefaultSort
+		}
+		if _, ok := probe["dbBrowserOnClick"]; ok {
+			s.settings.DBBrowserOnClick = v.DBBrowserOnClick
 		}
 	}
 	if v.PageSize > 0 {

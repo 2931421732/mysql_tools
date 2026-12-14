@@ -6,7 +6,7 @@ import {
 import { icon } from './icons.js';
 import { Grid, gridToCSV } from './grid.js';
 import { SQLEditor } from './editor.js';
-import { openAssistant } from './ai.js';
+import { openAssistant, closeAssistantForConnection } from './ai.js';
 import { setLang, getLang, translateTree } from './i18n.js';
 
 const $ = (sel) => document.querySelector(sel);
@@ -16,7 +16,7 @@ const S = {
   connections: [],
   multiSelect: false,
   selectedConns: new Set(),
-  settings: { theme: 'dark', language: 'en', pageSize: 200, maxRows: 1000, fontSize: 13, fontFamily: 'system', background: '', defaultSort: true },
+  settings: { theme: 'dark', language: 'en', pageSize: 200, maxRows: 1000, fontSize: 13, fontFamily: 'system', background: '', defaultSort: true, fullHistory: false, dbBrowserOnClick: true },
   tabs: [],
   activeId: null,
   seq: 0,
@@ -327,19 +327,25 @@ function renderTree() {
   tree.innerHTML = '';
   const q = S.search.toLowerCase();
   if (S.multiSelect) tree.append(buildConnBulkBar());
-  let shown = 0;
-  for (const conn of S.connections) {
+  const hit = (conn) => {
     const cs = connState(conn.id);
-    const connHit = !q || matches(conn.name, q) || matches(conn.host, q) || matches(conn.user, q) || matches(conn.group, q);
-    if (!connHit) continue;
-    shown++;
-    tree.append(renderConnNode(conn, cs, q, connHit));
-  }
-  if (!shown) {
-    tree.append(h('div', { class: 'tree-empty', style: { padding: '18px 10px' } },
-      S.connections.length ? '没有匹配的连接' : '还没有连接，点击 + 新建'));
-    if (!S.connections.length) {
-      tree.append(h('button', { class: 'btn sm', style: { margin: '0 12px' }, onClick: () => openConnectionDialog() }, '新建连接'));
+    return !q || matches(conn.name, q) || matches(conn.host, q) || matches(conn.user, q) || matches(conn.group, q);
+  };
+  const rendered = S.connections.filter(hit);
+  const connected = rendered.filter((conn) => { const cs = connState(conn.id); return !!(cs.connected || cs.sessionId); });
+  const others = rendered.filter((conn) => { const cs = connState(conn.id); return !(cs.connected || cs.sessionId); });
+  if (!S.connections.length) {
+    tree.append(h('div', { class: 'tree-empty', style: { padding: '18px 10px' } }, '还没有连接，点击 + 新建'));
+    tree.append(h('button', { class: 'btn sm', style: { margin: '0 12px' }, onClick: () => openConnectionDialog() }, '新建连接'));
+  } else if (!rendered.length) {
+    tree.append(h('div', { class: 'tree-empty', style: { padding: '18px 10px' } }, '没有匹配的连接'));
+  } else {
+    tree.append(h('div', { class: 'tree-group-head' }, h('span', {}, '已连接数据源'), h('span', { class: 'tree-group-count' }, String(connected.length))));
+    if (!connected.length) tree.append(h('div', { class: 'tree-group-empty' }, '暂无已连接数据源'));
+    for (const conn of connected) tree.append(renderConnNode(conn, connState(conn.id), q, true));
+    if (others.length) {
+      tree.append(h('div', { class: 'tree-group-head' }, h('span', {}, '其他数据源'), h('span', { class: 'tree-group-count' }, String(others.length))));
+      for (const conn of others) tree.append(renderConnNode(conn, connState(conn.id), q, true));
     }
   }
   tree.scrollTop = scrollTop;
@@ -381,6 +387,7 @@ function renderConnNode(conn, cs, q, connHit) {
         for (const key of [...S.tableDetails.keys()]) if (key.startsWith(`${conn.id}|`)) S.tableDetails.delete(key);
         renderTree();
       } },
+      ...(connected ? [{ label: '断开链接', icon: 'link', action: () => disconnectConnection(conn) }] : []),
       { sep: true },
       { label: '编辑连接', icon: 'pencil', action: () => openConnectionDialog(conn) },
       { label: '删除连接', icon: 'trash', danger: true, action: () => deleteConnection(conn) },
@@ -414,7 +421,10 @@ function renderDbNode(conn, cs, db) {
     h('span', { class: 'node-name' }, db.name),
     h('span', { class: 'node-meta' }, db.tables ? formatNumber(db.tables) : ''),
   );
-  row.addEventListener('click', () => openTableDrawer(conn.id, db.name));
+  row.addEventListener('click', () => {
+    if (S.settings.dbBrowserOnClick === false) toggleDb(conn.id, db.name);
+    else openTableBrowser(conn.id, db.name);
+  });
   row.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     contextMenu(e.clientX, e.clientY, [
@@ -585,6 +595,99 @@ function renderTableDrawer() {
   paint();
 }
 
+function openTableBrowser(connId, dbName) {
+  const existing = S.tabs.find((t) => t.kind === 'browser' && t.connId === connId && t.db === dbName);
+  if (existing) { activateTab(existing.id); return existing; }
+  const tab = addTab('browser', { connId, db: dbName, title: dbName });
+  tab.browserView = 'all';
+  tab.browserQuery = '';
+  tab.browserLoading = true;
+  buildTableBrowserTab(tab);
+  return tab;
+}
+
+function buildTableBrowserTab(tab) {
+  const root = h('div', { class: 'tb' });
+  const cs = connState(tab.connId);
+  const title = h('div', { class: 'tb-title' }, h('span', { class: 'tb-db-icon', html: icon('database') }),
+    h('div', {}, h('strong', {}, tab.db), h('span', {}, connById(tab.connId)?.name || '')));
+  const refresh = h('button', { class: 'btn ghost sm icon', title: '刷新', html: icon('refresh') });
+  const head = h('div', { class: 'tb-head' }, title, h('span', { class: 'flex-1' }), refresh);
+  const nav = h('div', { class: 'tb-nav' });
+  const search = h('input', { class: 'input', placeholder: '搜索表 / 视图', spellcheck: 'false' });
+  const searchBtn = h('button', { class: 'btn ghost sm icon', title: '搜索表', html: icon('search') });
+  const body = h('div', { class: 'tb-body' });
+  const tabBar = h('div', { class: 'tb-tabs' },
+    ...[['all', '全部'], ['table', '表'], ['view', '视图']].map(([key, label]) => {
+      const b = h('button', { class: 'tt-subtab', 'data-view': key }, label);
+      b.addEventListener('click', () => { tab.browserView = key; paint(); });
+      return b;
+    }));
+  const paint = () => {
+    const objects = cs.objects.get(tab.db);
+    tabBar.querySelectorAll('.tt-subtab').forEach((b) => b.classList.toggle('active', b.dataset.view === tab.browserView));
+    body.innerHTML = '';
+    if (tab.browserLoading || !objects) {
+      body.append(h('div', { class: 'drawer-empty' }, h('span', { class: 'spinner' }), '加载对象…'));
+      return;
+    }
+    const q = (tab.browserQuery || '').toLowerCase();
+    const match = (o) => !q || o.name.toLowerCase().includes(q);
+    const tables = objects.filter((o) => o.type !== 'VIEW' && match(o));
+    const views = objects.filter((o) => o.type === 'VIEW' && match(o));
+    const showTables = tab.browserView === 'all' || tab.browserView === 'table';
+    const showViews = tab.browserView === 'all' || tab.browserView === 'view';
+    const active = activeTab();
+    const section = (label, rows, iconName) => {
+      if (!rows.length) return;
+      body.append(h('div', { class: 'tb-section' }, `${label} · ${rows.length}`));
+      for (const o of rows) {
+        const selected = active?.kind === 'table' && active.connId === tab.connId && active.db === tab.db && active.table === o.name;
+        body.append(h('button', { class: 'tb-item' + (selected ? ' selected' : ''), onClick: () => openTable(tab.connId, tab.db, o.name) },
+          h('span', { class: 'tb-item-icon', html: icon(iconName) }),
+          h('span', { class: 'tb-item-name' }, o.name),
+          h('span', { class: 'tb-item-meta' }, o.engine || '')));
+      }
+    };
+    if (showTables) section('表', tables, 'table');
+    if (showViews) section('视图', views, 'view');
+    if ((showTables && tables.length) || (showViews && views.length)) return;
+    body.append(h('div', { class: 'drawer-empty' }, q ? '没有匹配的表' : '没有对象'));
+  };
+  search.addEventListener('input', debounce(() => { tab.browserQuery = search.value; paint(); }, 90));
+  searchBtn.addEventListener('click', () => search.focus());
+  search.addEventListener('keydown', (e) => { if (e.key === 'Escape') search.value = ''; });
+  tabBar.append(h('span', { class: 'flex-1' }), h('span', { class: 'tb-search-wrap' }, h('span', { class: 'search-icon' }), search, searchBtn));
+  root.append(head, h('div', { class: 'tb-nav-row' }, tabBar), body);
+  tab.el.append(root);
+  tab.browserPaint = paint;
+
+  const load = async (force = false) => {
+    if (!force && cs.objects.has(tab.db)) { tab.browserLoading = false; paint(); return; }
+    if (cs.loadingObjects.has(tab.db)) { paint(); return; }
+    tab.browserLoading = true;
+    paint();
+    cs.loadingObjects.add(tab.db);
+    try {
+      const sid = await ensureTreeSession(tab.connId);
+      const objects = await apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(tab.db)}`);
+      cs.objects.set(tab.db, objects);
+    } catch (err) { toast(`加载 ${tab.db} 失败：${err.message}`, 'err', 5000); }
+    finally {
+      tab.browserLoading = false;
+      cs.loadingObjects.delete(tab.db);
+      paint();
+    }
+  };
+  tab.onActivate = () => { if (!cs.objects.has(tab.db) && !tab.browserLoading) load(); else paint(); };
+  refresh.addEventListener('click', async () => {
+    cs.objects.delete(tab.db);
+    for (const key of [...S.tableDetails.keys()]) if (key.startsWith(`${tab.connId}|${tab.db}|`)) S.tableDetails.delete(key);
+    await load(true);
+  });
+  load();
+}
+
 async function toggleDb(connId, dbName, forceLoad = false) {
   const cs = connState(connId);
   if (cs.openDbs.has(dbName)) {
@@ -604,6 +707,44 @@ async function toggleDb(connId, dbName, forceLoad = false) {
     toast(`加载 ${dbName} 失败：${err.message}`, 'err', 5000);
   }
   renderTree();
+}
+
+async function disconnectConnection(conn) {
+  const ok = await confirmDialog({
+    title: '断开链接',
+    message: `确定断开 <code>${escapeHtml(conn.name)}</code> 的连接？<br><span class="faint">不会删除连接配置，稍后可再次点击连接。</span>`,
+    confirmText: '断开链接',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const cs = connState(conn.id);
+    const tabs = S.tabs.filter((t) => t.connId === conn.id);
+    for (const tab of tabs) {
+      if (tab.sessionId) apiPost('/api/session/close', { session: tab.sessionId }).catch(() => {});
+      tab.sessionId = null;
+      tab.opening = null;
+      tab.server = null;
+      if (tab.running) tab.running = false;
+    }
+    if (cs.sessionId) apiPost('/api/session/close', { session: cs.sessionId }).catch(() => {});
+    closeAssistantForConnection(conn.id);
+    if (S.tableDrawer?.connId === conn.id) closeTableDrawer();
+    cs.sessionId = null;
+    cs.connected = false;
+    cs.server = null;
+    cs.databases = null;
+    cs.objects.clear();
+    cs.openDbs.clear();
+    cs.loadingObjects.clear();
+    cs.expanded = false;
+    cs.loading = false;
+    cs.opening = null;
+    cs.error = null;
+    renderTree();
+    if (S.activeTabConn === conn.id) updateStatusForTab(activeTab());
+    toast('连接已断开', 'ok');
+  } catch (err) { toast(err.message, 'err', 5000); }
 }
 
 async function deleteConnection(conn) {
@@ -641,7 +782,7 @@ async function reloadConnections() {
 /* ------------------------------------------------------------------ */
 
 function tabIcon(kind) {
-  return { query: 'code', table: 'table', monitor: 'activity', welcome: 'bolt' }[kind] || 'file';
+  return { query: 'code', table: 'table', browser: 'database', monitor: 'activity', welcome: 'bolt' }[kind] || 'file';
 }
 
 function activeTab() { return S.tabs.find((t) => t.id === S.activeId) || null; }
@@ -3141,6 +3282,8 @@ async function openSettings(section = 'general') {
   const maxRows = h('input', { class: 'input', type: 'number', value: S.settings.maxRows });
   const defaultSort = h('input', { type: 'checkbox' });
   defaultSort.checked = S.settings.defaultSort !== false;
+  const dbBrowserOnClick = h('input', { type: 'checkbox' });
+  dbBrowserOnClick.checked = S.settings.dbBrowserOnClick !== false;
   const fullHistory = h('input', { type: 'checkbox' });
   fullHistory.checked = !!S.settings.fullHistory;
 
@@ -3204,6 +3347,7 @@ async function openSettings(section = 'general') {
     field('每页行数', pageSize, '表数据浏览的默认分页大小'),
     field('查询最大行数', maxRows, '单次查询最多返回的行数'),
     h('div', { class: 'field wide' }, h('label', { class: 'check' }, defaultSort, h('span', {}, '默认按主键倒序（无主键不生效）'))),
+    h('div', { class: 'field wide' }, h('label', { class: 'check' }, dbBrowserOnClick, h('span', {}, '点击数据库时自动打开表浏览器（关闭后点击库展开左侧表树）'))),
     h('div', { class: 'field wide' }, h('label', { class: 'check' }, fullHistory, h('span', {}, '历史记录保存完整 SQL（默认只存首行 + 摘要，避免敏感值落盘）'))),
     h('div', { class: 'field wide' }, h('label', {}, '背景图片'), bgPreview, h('div', { class: 'row gap-8' }, bgPick, bgClear), bgHint),
   );
@@ -3356,6 +3500,7 @@ async function openSettings(section = 'general') {
       background: bgName,
       defaultSort: defaultSort.checked,
       fullHistory: fullHistory.checked,
+      dbBrowserOnClick: dbBrowserOnClick.checked,
     });
     try {
       await apiPost('/api/settings', S.settings);

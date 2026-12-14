@@ -904,3 +904,34 @@ html.native-shell .modal-overlay { padding-top: 50px; }
 .ai-table-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-compose-bar .btn { flex: 0 0 auto; }
 .ai-compose-bar .ai-budget { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* connected datasource tree groups */
+.tree-group-head { display: flex; align-items: center; gap: 6px; padding: 9px 12px 4px; font-size: 9.5px; font-weight: 650; letter-spacing: .07em; color: var(--text-faint); text-transform: uppercase; }
+.tree-group-count { margin-left: auto; font-size: 9px; color: var(--text-faint); background: var(--bg-soft); border: 1px solid var(--border-soft); border-radius: 9px; padding: 0 6px; }
+.tree-group-empty { padding: 4px 16px 6px; font-size: 10.5px; color: var(--text-faint); }
+
+/* centered database table browser tab */
+.tb { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.tb-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border-soft); background: var(--panel); }
+.tb-title { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.tb-title > div { display: flex; flex-direction: column; min-width: 0; }
+.tb-title strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-title span { font-size: 10px; color: var(--text-faint); }
+.tb-db-icon { width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; border-radius: 7px; background: var(--accent-dim); color: var(--accent); }
+.tb-db-icon svg { width: 16px; height: 16px; }
+.tb-nav-row { padding: 0 16px; border-bottom: 1px solid var(--border-soft); background: var(--panel); }
+.tb-tabs { display: flex; align-items: center; gap: 2px; height: 36px; }
+.tb-search-wrap { position: relative; display: flex; align-items: center; gap: 4px; width: 260px; max-width: 42vw; }
+.tb-search-wrap .search-icon { top: 7px; left: 8px; }
+.tb-search-wrap input { width: 100%; height: 27px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-soft); padding: 0 8px 0 27px; font-size: 11px; color: var(--text); outline: none; }
+.tb-search-wrap input:focus { border-color: var(--accent-line); }
+.tb-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px 24px; max-width: 1100px; width: 100%; margin: 0 auto; }
+.tb-section { padding: 12px 4px 6px; font-size: 9.5px; font-weight: 650; letter-spacing: .08em; color: var(--text-faint); text-transform: uppercase; }
+.tb-item { width: 100%; display: flex; align-items: center; gap: 9px; border: 1px solid transparent; background: transparent; color: var(--text); padding: 8px 10px; border-radius: 7px; text-align: left; font-size: 12px; }
+.tb-item:hover { background: var(--panel-2); border-color: var(--border-soft); }
+.tb-item.selected { background: var(--accent-dim); border-color: var(--accent-line); color: var(--accent); }
+.tb-item-icon { width: 15px; height: 15px; color: var(--text-faint); flex: 0 0 auto; }
+.tb-item-icon svg { width: 15px; height: 15px; }
+.tb-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-item-meta { font-size: 9.5px; color: var(--text-faint); }
+.tb-nav-row .tt-subtab { height: 34px; padding: 0 10px; }

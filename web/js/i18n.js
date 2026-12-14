@@ -3,7 +3,10 @@
 const EN = {
   '连接': 'Connections', '新建连接': 'New Connection', '新建连接 (⌘N)': 'New Connection (⌘N)',
   '搜索连接、库、表': 'Search connections, databases, tables', '搜索连接源': 'Search connections', '刷新连接树': 'Refresh tree',
-  '查数据': 'Query', '排障': 'Diagnose', '查看上下文与预算': 'View context & budget',
+  '查数据': 'Query', '排障': 'Diagnose', '已连接数据源': 'Connected data sources', '其他数据源': 'Other data sources',
+  '暂无已连接数据源': 'No connected data sources', '断开链接': 'Disconnect',
+  '点击数据库时自动打开表浏览器（关闭后点击库展开左侧表树）': 'Open table browser on database click (off: expand tree)',
+  '全部': 'All', '查看上下文与预算': 'View context & budget',
   '上下文预算与预览': 'Context budget & preview', '分析错误、日志和源码': 'Diagnose errors, logs & source',
   '让 AI 帮你写 SQL': 'Let AI write SQL', '系统提示 / Schema': 'System prompt / Schema',
   '编辑器 SQL / 错误': 'Editor SQL / error', '附件 / 日志 / 源码': 'Attachments / logs / source',

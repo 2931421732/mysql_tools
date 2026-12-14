@@ -35,6 +35,10 @@ export async function openAssistant(ctx = {}) {
   await bootstrap();
 }
 
+export function closeAssistantForConnection(connId) {
+  if (live && live.connId === connId) closeAssistant();
+}
+
 export function closeAssistant() {
   if (!live) return;
   if (live.sessionId) apiPost('/api/session/close', { session: live.sessionId }).catch(() => {});
