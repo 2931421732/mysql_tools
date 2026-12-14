@@ -35,18 +35,41 @@ const (
 	maxSchemaChars  = 24000
 )
 
-// SchemaSnapshot builds a compact, index-aware description of selected databases.
-func (s *Session) SchemaSnapshot(ctx context.Context, databases []string) (*SchemaInfo, error) {
+// SchemaSnapshot builds a compact, index-aware description of selected
+// databases. Optional onlyTables values use "db.table" references and restrict
+// the snapshot to those exact tables.
+func (s *Session) SchemaSnapshot(ctx context.Context, databases []string, onlyTables ...string) (*SchemaInfo, error) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 
-	dbs := make([]string, 0, len(databases))
+	type tableRef struct{ db, name string }
+	refs := make([]tableRef, 0, len(onlyTables))
+	seenRef := map[string]bool{}
+	for _, raw := range onlyTables {
+		db, name, ok := strings.Cut(strings.TrimSpace(raw), ".")
+		db, name = strings.TrimSpace(db), strings.TrimSpace(name)
+		if !ok || db == "" || name == "" {
+			continue
+		}
+		key := db + "\x00" + name
+		if !seenRef[key] {
+			seenRef[key] = true
+			refs = append(refs, tableRef{db: db, name: name})
+		}
+	}
+	dbs := make([]string, 0, len(databases)+len(refs))
 	seen := map[string]bool{}
 	for _, d := range databases {
 		d = strings.TrimSpace(d)
 		if d != "" && !seen[d] {
 			seen[d] = true
 			dbs = append(dbs, d)
+		}
+	}
+	for _, r := range refs {
+		if !seen[r.db] {
+			seen[r.db] = true
+			dbs = append(dbs, r.db)
 		}
 	}
 	if len(dbs) == 0 {
@@ -63,14 +86,25 @@ func (s *Session) SchemaSnapshot(ctx context.Context, databases []string) (*Sche
 	for i, d := range dbs {
 		args[i] = d
 	}
+	tableFilter := ""
+	filterArgs := []any{}
+	if len(refs) > 0 {
+		parts := make([]string, 0, len(refs))
+		for _, r := range refs {
+			parts = append(parts, "(TABLE_SCHEMA=? AND TABLE_NAME=?)")
+			filterArgs = append(filterArgs, r.db, r.name)
+		}
+		tableFilter = " AND (" + strings.Join(parts, " OR ") + ")"
+	}
+	tableArgs := append(append([]any{}, args...), filterArgs...)
 
 	tables := make([]*schemaTable, 0, 32)
 	byKey := map[string]*schemaTable{}
 	trows, err := s.conn.QueryContext(ctx,
 		`SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE,IFNULL(ENGINE,''),IFNULL(TABLE_ROWS,0),IFNULL(TABLE_COMMENT,'')
 		   FROM information_schema.TABLES
-		  WHERE TABLE_SCHEMA IN (`+placeholders+`) AND TABLE_TYPE IN ('BASE TABLE','VIEW')
-		  ORDER BY TABLE_SCHEMA,TABLE_NAME`, args...)
+		  WHERE TABLE_SCHEMA IN (`+placeholders+`) AND TABLE_TYPE IN ('BASE TABLE','VIEW')`+tableFilter+`
+		  ORDER BY TABLE_SCHEMA,TABLE_NAME`, tableArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -94,8 +128,8 @@ func (s *Session) SchemaSnapshot(ctx context.Context, databases []string) (*Sche
 	crows, err := s.conn.QueryContext(ctx,
 		`SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,IFNULL(COLUMN_KEY,''),IFNULL(EXTRA,''),IFNULL(COLUMN_COMMENT,'')
 		   FROM information_schema.COLUMNS
-		  WHERE TABLE_SCHEMA IN (`+placeholders+`)
-		  ORDER BY TABLE_SCHEMA,TABLE_NAME,ORDINAL_POSITION`, args...)
+		  WHERE TABLE_SCHEMA IN (`+placeholders+`)`+tableFilter+`
+		  ORDER BY TABLE_SCHEMA,TABLE_NAME,ORDINAL_POSITION`, tableArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -118,8 +152,8 @@ func (s *Session) SchemaSnapshot(ctx context.Context, databases []string) (*Sche
 	irows, err := s.conn.QueryContext(ctx,
 		`SELECT TABLE_SCHEMA,TABLE_NAME,INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME
 		   FROM information_schema.STATISTICS
-		  WHERE TABLE_SCHEMA IN (`+placeholders+`)
-		  ORDER BY TABLE_SCHEMA,TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX`, args...)
+		  WHERE TABLE_SCHEMA IN (`+placeholders+`)`+tableFilter+`
+		  ORDER BY TABLE_SCHEMA,TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX`, tableArgs...)
 	if err != nil {
 		return nil, err
 	}

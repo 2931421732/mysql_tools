@@ -53,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 		"/api/databases":                 s.handleDatabases,
 		"/api/objects":                   s.handleObjects,
 		"/api/table":                     s.handleTable,
+		"/api/table/columns":             s.handleTableColumnsUpdate,
 		"/api/query":                     s.handleQuery,
 		"/api/query/cancel":              s.handleCancel,
 		"/api/query/cell":                s.handleQueryCell,

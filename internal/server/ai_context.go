@@ -84,7 +84,7 @@ func (s *Server) buildAIContext(ctx context.Context, cfg config.AIConfig, req ai
 	schemaTables := 0
 	schemaTruncated := false
 	if sess != nil && len(dbs) > 0 {
-		schema, err := sess.SchemaSnapshot(ctx, dbs)
+		schema, err := sess.SchemaSnapshot(ctx, dbs, req.Tables...)
 		if err != nil {
 			return nil, err
 		}
@@ -177,7 +177,7 @@ func (s *Server) handleAIContext(w http.ResponseWriter, r *http.Request) {
 	low, high := aiEstimateTokens(out.System + historyText.String())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mode": out.Mode, "chars": chars, "estimatedTokens": (low + high) / 2,
-		"tokenRange": []int{low, high},
+		"tokenRange":  []int{low, high},
 		"systemChars": chars, "historyChars": historyChars,
 		"schemaChars": out.SchemaChars, "sqlChars": out.SQLChars,
 		"errorChars": out.ErrorChars, "attachmentChars": out.AttachmentChars,

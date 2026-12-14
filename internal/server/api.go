@@ -821,3 +821,33 @@ func (s *Server) handleDeleteConnections(w http.ResponseWriter, r *http.Request)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(req.IDs)})
 }
+
+func (s *Server) handleTableColumnsUpdate(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var req struct {
+		Session  string             `json:"session"`
+		Database string             `json:"database"`
+		Table    string             `json:"table"`
+		Columns  []mysqlx.ColumnDef `json:"columns"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	sess, ok := sessionByID(s, w, req.Session)
+	if !ok {
+		return
+	}
+	if req.Database == "" || req.Table == "" {
+		fail(w, http.StatusBadRequest, errors.New("database and table are required"))
+		return
+	}
+	sqlText, err := sess.AlterTableColumns(r.Context(), req.Database, req.Table, req.Columns)
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sql": sqlText})
+}

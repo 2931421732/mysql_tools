@@ -57,7 +57,7 @@ Why Go:
 - **Saved queries**: name and save SQL snippets; they are stored per connection endpoint (`host:port`) and shown again for the same connection.
 - **Settings**: language (English default, 中文), dark/light theme, UI/editor font, editor font size, background image, default primary-key descending sort, and the DeepSeek configuration all live in one Settings dialog. Open it from the top toolbar, the sidebar, or macOS `NavMini → Settings…` (`⌘,`).
 - **Connection state**: disconnected connections are white; the icon turns green once a session is open.
-- **Structure and DDL**: columns, indexes, foreign keys, table info, `SHOW CREATE TABLE`; copy, download, or open in the editor.
+- **Structure and DDL**: columns, indexes, foreign keys, table info, `SHOW CREATE TABLE`; edit types/NULL/default/comment, add columns and drop columns (existing column names stay immutable; generated columns are read-only); copy, download, or open in the editor.
 - **Quick backup**: right-click a table → `CREATE TABLE … LIKE` + `INSERT … SELECT`, keeping structure and data in the current database.
 - **Server monitoring**: connections, QPS, uptime, slow queries, buffer pool hit rate, traffic, process list with the ability to kill connections, status variables.
 
@@ -65,6 +65,7 @@ Why Go:
 
 - **Two modes**: **Query** (schema → SQL) and **Diagnose** (SQL errors, logs, source code → root cause). The mode changes the system prompt and can work without a database in diagnose mode.
 - **Current SQL context**: the active query tab's SQL, selected SQL, and latest execution error are sent automatically; no copy/paste needed.
+- **Table scope**: select specific tables per database before asking; no selection means the selected databases' full schema (subject to the context cap).
 - **Context preview**: the info button shows estimated tokens, section sizes (schema, SQL/error, attachments, history) and the exact system context before sending.
 - **Providers**: DeepSeek (OpenAI-compatible), Claude Code (Anthropic Messages), and Codex (OpenAI Responses).
 - **Local config import**: choose `引用本地配置` to read Claude Code (`~/.claude/settings.json`) or Codex (`~/.codex/config.toml` + `auth.json`) in place. Files are read-only and never modified; API keys never reach the browser.
@@ -183,7 +184,7 @@ docs/                 reference application architecture analysis, REA evidence,
 - No ER diagrams, data sync/transfer, scheduling, BI, or debugger (see the analysis report for how the reference application handles these modules).
 - DeepSeek requires your own API key; it is off by default and enabled after first configuration. AI requests send the schema of the selected databases to the configured Base URL — choose the scope carefully for sensitive databases.
 - The AI is limited to one statement per turn and never executes automatically; there is no streaming output; at most 2 read-only probes, each with LIMIT 50.
-- The table designer is read-only: you can inspect structure, indexes, foreign keys, and DDL, but cannot alter columns.
+- The structure editor supports add/modify/drop columns; renaming existing columns and editing generated-column expressions are not supported.
 - SQL scripts do not support `DELIMITER`; multi-statement scripts for stored procedures and triggers must be split by hand.
 - Transactions are session-scoped: `BEGIN … COMMIT` works within one query tab, but is not shared across tabs.
 - Query results are capped at 1 MiB per row; larger rows are truncated with a notice.

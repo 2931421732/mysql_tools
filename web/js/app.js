@@ -1295,6 +1295,8 @@ function buildTableTab(tab) {
   tab.timestampDisplay = false;
   tab.filterOpen = true;
   tab.sortCleared = false;
+  tab.structureEditing = false;
+  tab.structureDraft = [];
 
   const root = h('div', { class: 'tt' });
   const title = h('div', { class: 'tt-title' },
@@ -2437,7 +2439,12 @@ function renderTableStructure(tab) {
     tab.contentEl.append(h('div', { class: 'loading-row' }, h('span', { class: 'spinner' }), '加载表结构…'));
     return;
   }
+  if (tab.structureEditing) { renderStructureEditor(tab); return; }
   const wrap = h('div', { class: 'struct' });
+  if (d.type === 'TABLE') {
+    wrap.append(h('div', { class: 'struct-actions' },
+      h('button', { class: 'btn sm primary', html: icon('pencil') + '<span>编辑结构</span>', onClick: () => startStructureEdit(tab) })));
+  }
   const info = h('div', { class: 'kv-grid' });
   const kv = (k, v) => h('div', { class: 'kv-row' }, h('span', { class: 'k' }, k), h('span', { class: 'v' }, v ?? '—'));
   info.append(
@@ -2481,6 +2488,111 @@ function renderTableStructure(tab) {
     </tr>`).join('')}</tbody>`;
     wrap.append(h('h4', {}, `外键 · ${d.foreignKeys.length}`), fkTable);
   }
+  tab.contentEl.append(wrap);
+}
+
+function startStructureEdit(tab) {
+  const d = tab.detail;
+  if (!d) return;
+  tab.structureDraft = d.columns.map((c) => ({
+    isNew: false, original: c.name, name: c.name, columnType: c.columnType,
+    nullable: c.nullable, defaultNull: c.default === null || c.default === undefined,
+    defaultValue: c.default ?? '', comment: c.comment || '', extra: c.extra || '', generated: !!c.generated,
+  }));
+  tab.structureEditing = true;
+  renderTableContent(tab);
+}
+
+function renderStructureEditor(tab) {
+  const d = tab.detail;
+  const draft = tab.structureDraft || [];
+  const wrap = h('div', { class: 'struct struct-edit' });
+  const save = h('button', { class: 'btn sm primary', html: icon('save') + '<span>保存结构</span>' });
+  const cancel = h('button', { class: 'btn sm', onClick: () => { tab.structureEditing = false; tab.structureDraft = []; renderTableContent(tab); } }, '取消');
+  const add = h('button', { class: 'btn sm', html: icon('plus') + '<span>添加字段</span>' });
+  wrap.append(h('div', { class: 'struct-actions' }, save, add, cancel,
+    h('span', { class: 'faint', style: { fontSize: '11px' } }, '已有字段的名称不可修改；可修改类型、NULL、默认值、注释，或删除/新增字段。')));
+  if (!draft.length) wrap.append(h('div', { class: 'empty-state compact' }, h('h3', {}, '没有字段'), h('p', {}, '点击「添加字段」。')));
+  const table = h('table', { class: 'struct-table struct-edit-table' });
+  const thead = h('thead', {}, h('tr', {},
+    h('th', {}, '列名'), h('th', {}, '类型'), h('th', {}, 'NULL'), h('th', {}, '默认值'),
+    h('th', {}, '额外'), h('th', {}, '注释'), h('th', {}, '')));
+  const tbody = h('tbody');
+  const typeListId = 'struct-types-' + tab.id;
+  const typeList = h('datalist', { id: typeListId },
+    ...['int', 'bigint', 'tinyint(1)', 'varchar(255)', 'char(32)', 'text', 'mediumtext', 'longtext',
+      'decimal(10,2)', 'double', 'datetime', 'timestamp', 'date', 'time', 'json', 'blob'].map((t) => h('option', { value: t })));
+  const redraw = () => { tab.structureDraft = draft; renderTableContent(tab); };
+  for (const row of draft) {
+    const nameInput = h('input', { class: 'input struct-input', value: row.name, disabled: !row.isNew, placeholder: '字段名' });
+    nameInput.addEventListener('input', () => { row.name = nameInput.value; });
+    const typeInput = h('input', { class: 'input struct-input', list: typeListId, value: row.columnType, disabled: row.generated, placeholder: 'varchar(255)' });
+    typeInput.addEventListener('input', () => { row.columnType = typeInput.value; });
+    const nullBox = h('input', { type: 'checkbox' });
+    nullBox.checked = row.nullable; nullBox.disabled = row.generated;
+    nullBox.addEventListener('change', () => { row.nullable = nullBox.checked; });
+    const defNull = h('input', { type: 'checkbox' });
+    defNull.checked = row.defaultNull; defNull.disabled = row.generated;
+    const defInput = h('input', { class: 'input struct-input', value: row.defaultValue, disabled: row.defaultNull || row.generated, placeholder: row.defaultNull ? 'NULL' : '' });
+    defNull.addEventListener('change', () => { row.defaultNull = defNull.checked; defInput.disabled = row.defaultNull || row.generated; });
+    defInput.addEventListener('input', () => { row.defaultValue = defInput.value; });
+    const commentInput = h('input', { class: 'input struct-input', value: row.comment, disabled: row.generated, placeholder: '注释' });
+    commentInput.addEventListener('input', () => { row.comment = commentInput.value; });
+    const remove = h('button', { class: 'btn ghost sm icon', title: '删除字段', html: icon('trash'), onClick: () => {
+      tab.structureDraft = draft.filter((x) => x !== row);
+      redraw();
+    } });
+    tbody.append(h('tr', {},
+      h('td', {}, nameInput),
+      h('td', {}, typeInput),
+      h('td', {}, nullBox),
+      h('td', {}, h('div', { class: 'struct-default' }, defNull, defInput)),
+      h('td', { class: 'dim' }, row.extra || (row.isNew ? '新增' : '—')),
+      h('td', {}, commentInput),
+      h('td', {}, remove),
+    ));
+  }
+  table.append(thead, tbody);
+  wrap.append(typeList, table);
+  add.addEventListener('click', () => {
+    tab.structureDraft = [...draft, { isNew: true, original: '', name: '', columnType: 'varchar(255)', nullable: true, defaultNull: true, defaultValue: '', comment: '', extra: '', generated: false }];
+    renderTableContent(tab);
+  });
+  save.addEventListener('click', async () => {
+    const cols = tab.structureDraft.map((r) => ({
+      name: String(r.name || '').trim(), columnType: String(r.columnType || '').trim(),
+      nullable: !!r.nullable, default: r.defaultNull ? null : String(r.defaultValue ?? ''),
+      comment: String(r.comment || ''),
+    }));
+    if (cols.some((c) => !c.name)) { toast('字段名不能为空', 'warn'); return; }
+    if (new Set(cols.map((c) => c.name)).size !== cols.length) { toast('字段名不能重复', 'warn'); return; }
+    const removed = (d.columns || []).map((c) => c.name).filter((n) => !cols.some((c) => c.name === n));
+    if (removed.length) {
+      const ok = await confirmDialog({
+        title: '删除字段',
+        message: `保存后将删除字段：<code>${escapeHtml(removed.join(', '))}</code>。此操作会丢失这些列的数据，确定继续？`,
+        confirmText: '删除并保存', danger: true,
+      });
+      if (!ok) return;
+    }
+    save.disabled = true;
+    try {
+      await withTabSession(tab, (sid) => apiPost('/api/table/columns', {
+        session: sid, database: tab.db, table: tab.table, columns: cols,
+      }));
+      S.tableDetails.delete(tableCacheKey(tab.connId, tab.db, tab.table));
+      tab.detail = null;
+      tab.structureEditing = false;
+      tab.structureDraft = [];
+      tab.filters = [];
+      tab.order = [];
+      tab.sortCleared = false;
+      tab.page = 0;
+      toast('表结构已更新', 'ok');
+      await loadTableDetail(tab);
+      loadTableRows(tab);
+    } catch (err) { toast(err.message, 'err', 8000); save.disabled = false; }
+  });
   tab.contentEl.append(wrap);
 }
 

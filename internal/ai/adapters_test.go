@@ -56,7 +56,10 @@ func TestResponsesChat(t *testing.T) {
 }
 
 func TestDetectClaudeLocal(t *testing.T) {
-	dir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".claude")
+	_ = os.MkdirAll(dir, 0o700)
 	p := filepath.Join(dir, "settings.json")
 	_ = os.WriteFile(p, []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://x/anthropic","ANTHROPIC_AUTH_TOKEN":"tok","ANTHROPIC_MODEL":"cm"}}`), 0o600)
 	got, err := DetectLocal("claude-code", p)
@@ -69,7 +72,10 @@ func TestDetectClaudeLocal(t *testing.T) {
 }
 
 func TestDetectCodexLocal(t *testing.T) {
-	dir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".codex")
+	_ = os.MkdirAll(dir, 0o700)
 	_ = os.WriteFile(filepath.Join(dir, "config.toml"), []byte(`model = "gpt-x"
 model_provider = "p"
 [model_providers.p]

@@ -1,4 +1,4 @@
-VERSION ?= 0.9.1
+VERSION ?= 0.10.0
 GOFLAGS ?= -mod=vendor
 
 .PHONY: build run app dev-db test clean

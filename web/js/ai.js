@@ -25,7 +25,7 @@ export async function openAssistant(ctx = {}) {
   const panel = buildPanel(ctx);
   live = {
     panel, ctx, connId: ctx.connId, sessionId: null, state: null, databases: [],
-    selectedDbs: new Set(), history: [], attachments: [], busy: false, last: null,
+    selectedDbs: new Set(), selectedTables: new Set(), history: [], attachments: [], busy: false, last: null,
     mode: ctx.mode === 'diagnose' ? 'diagnose' : 'query', contextTokens: null,
   };
   document.body.append(panel);
@@ -74,8 +74,7 @@ function buildPanel(ctx) {
   const composer = h('div', { class: 'ai-compose' }, rowCtx, attachmentsBox, input,
     h('div', { class: 'ai-compose-bar' },
       attachBtn, contextBtn,
-      h('span', { class: 'faint ai-attach-hint' }, 'xlsx / csv / 日志 / 源代码 / 压缩包'),
-      h('span', { class: 'flex-1' }), budgetBadge, h('span', { class: 'faint' }, '⌘↩ 发送'), sendBtn));
+      h('span', { class: 'flex-1' }), budgetBadge, sendBtn));
   panel.append(head, modeBar, notice, scopeBox, messages, composer);
   panel._ui = { modeBadge, modeBar, modeQuery, modeDiagnose, contextBtn, budgetBadge, scopeBox, notice, messages, input, sendBtn, rowCtx, settingsBtn, closeBtn, attachInput, attachBtn, attachmentsBox };
   closeBtn.addEventListener('click', closeAssistant);
@@ -226,7 +225,10 @@ function renderScope() {
     const label = h('label', { class: 'ai-db-chip' + (cb.checked ? ' active' : '') }, cb, h('span', {}, db.name));
     cb.addEventListener('change', () => {
       if (cb.checked) live.selectedDbs.add(db.name);
-      else live.selectedDbs.delete(db.name);
+      else {
+        live.selectedDbs.delete(db.name);
+        for (const key of [...live.selectedTables]) if (key.startsWith(db.name + '.')) live.selectedTables.delete(key);
+      }
       label.classList.toggle('active', cb.checked);
     });
     box.append(label);
@@ -239,9 +241,16 @@ function renderScope() {
       const first = live.databases.find((d) => !d.system);
       if (first) live.selectedDbs.add(first.name);
     }
+    for (const key of [...live.selectedTables]) {
+      const db = key.slice(0, key.indexOf('.'));
+      if (!live.selectedDbs.has(db)) live.selectedTables.delete(key);
+    }
     renderScope();
   });
-  box.append(all);
+  const tableBtn = h('button', { class: 'link-btn', title: '选择发送给 AI 的具体表；不选则使用所选库的全部表' },
+    `选择表${live.selectedTables.size ? ` (${live.selectedTables.size})` : ''}`);
+  tableBtn.addEventListener('click', openAITablePicker);
+  box.append(all, tableBtn);
 }
 
 function renderRowContext() {
@@ -354,6 +363,7 @@ function buildChatPayload(includeMessages = true) {
     currentDatabase: firstDb(),
     messages: includeMessages ? live.history.map((m) => ({ role: m.role, content: m.content })) : [],
     attachments: (live.attachments || []).map((a) => a.id),
+    tables: [...live.selectedTables],
     editorSQL: q.sql || '',
     selectedSQL: q.selectedSQL || '',
     lastError: q.error || '',
@@ -386,6 +396,58 @@ async function previewContext() {
       h('pre', { class: 'ai-context-preview' }, res.preview || ''));
     const m = openModal({ title: '上下文预算与预览', body, wide: true });
     m.footer.append(h('span', { class: 'spacer' }), h('button', { class: 'btn primary', onClick: () => m.close() }, '关闭'));
+  } catch (err) { toast(err.message, 'err', 6000); }
+}
+
+async function openAITablePicker() {
+  if (!live) return;
+  const dbs = [...live.selectedDbs];
+  if (!dbs.length) { toast('请先选择至少一个数据库', 'warn', 2500); return; }
+  try {
+    await ensureSession();
+    const groups = await Promise.all(dbs.map(async (db) => ({
+      db,
+      objects: await apiGet(`/api/objects?session=${encodeURIComponent(live.sessionId)}&db=${encodeURIComponent(db)}`),
+    })));
+    const temp = new Set(live.selectedTables);
+    const list = h('div', { class: 'ai-table-picker' });
+    const search = h('input', { class: 'input', placeholder: '搜索表名…', spellcheck: 'false' });
+    const rows = [];
+    for (const g of groups) {
+      const box = h('div', { class: 'ai-table-group' });
+      box.append(h('div', { class: 'ai-table-group-head' }, g.db));
+      for (const o of g.objects) {
+        const key = g.db + '.' + o.name;
+        const cb = h('input', { type: 'checkbox', checked: temp.has(key) });
+        cb.addEventListener('change', () => { if (cb.checked) temp.add(key); else temp.delete(key); });
+        const row = h('label', { class: 'ai-table-row' }, cb,
+          h('span', { class: 'ai-table-kind' }, o.type === 'VIEW' ? 'VIEW' : 'TABLE'),
+          h('span', { class: 'ai-table-name' }, o.name));
+        rows.push({ row, name: o.name.toLowerCase() });
+        box.append(row);
+      }
+      list.append(box);
+    }
+    search.addEventListener('input', () => {
+      const q = search.value.trim().toLowerCase();
+      for (const r of rows) r.row.classList.toggle('hidden', !!q && !r.name.includes(q));
+    });
+    const allBtn = h('button', { class: 'btn sm', type: 'button' }, '全选');
+    const clearBtn = h('button', { class: 'btn sm', type: 'button' }, '清空');
+    const body = h('div', {},
+      h('p', { class: 'hint' }, '只把选中的表结构发送给 AI；不选则发送所选数据库的全部表（最多 80 张）。'),
+      h('div', { class: 'row gap-8' }, search, allBtn, clearBtn),
+      list);
+    const m = openModal({ title: '选择 AI 使用的表', body, wide: true });
+    allBtn.addEventListener('click', () => { for (const g of groups) for (const o of g.objects) temp.add(g.db + '.' + o.name); for (const b of list.querySelectorAll('input[type=checkbox]')) b.checked = true; });
+    clearBtn.addEventListener('click', () => { temp.clear(); for (const b of list.querySelectorAll('input[type=checkbox]')) b.checked = false; });
+    const save = h('button', { class: 'btn primary' }, '应用');
+    save.addEventListener('click', () => {
+      live.selectedTables = temp;
+      m.close();
+      renderScope();
+    });
+    m.footer.append(h('span', { class: 'spacer' }), h('button', { class: 'btn', onClick: () => m.close() }, '取消'), save);
   } catch (err) { toast(err.message, 'err', 6000); }
 }
 

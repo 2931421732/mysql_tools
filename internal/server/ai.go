@@ -141,6 +141,7 @@ type aiChatRequest struct {
 	SelectedTable   string       `json:"selectedTable"`
 	SelectedRow     any          `json:"selectedRow"`
 	Attachments     []string     `json:"attachments"`
+	Tables          []string     `json:"tables"`
 	EditorSQL       string       `json:"editorSQL"`
 	SelectedSQL     string       `json:"selectedSQL"`
 	LastError       string       `json:"lastError"`

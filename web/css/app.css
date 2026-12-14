@@ -885,3 +885,22 @@ html.native-shell .modal-overlay { padding-top: 50px; }
 .ai-context-row { display: flex; justify-content: space-between; padding: 6px 9px; font-size: 11px; border-bottom: 1px solid var(--border-soft); }
 .ai-context-row:last-child { border-bottom: 0; }
 .ai-context-preview { max-height: 42vh; overflow: auto; white-space: pre-wrap; word-break: break-word; font: 11px/1.55 var(--mono); color: var(--text-dim); background: var(--bg-soft); border: 1px solid var(--border-soft); border-radius: 7px; padding: 9px; }
+
+/* table structure editor */
+.struct-actions { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; flex-wrap: wrap; }
+.struct-edit-table td { vertical-align: middle; }
+.struct-input { width: 100%; min-width: 80px; height: 26px; padding: 0 6px; font-size: 11px; }
+.struct-edit-table .struct-input[disabled] { opacity: .65; }
+.struct-default { display: flex; align-items: center; gap: 5px; }
+.struct-default input[type=checkbox] { flex: 0 0 auto; }
+
+/* AI table picker */
+.ai-table-picker { max-height: 46vh; overflow: auto; border: 1px solid var(--border-soft); border-radius: 7px; margin-top: 8px; padding: 4px; }
+.ai-table-group { padding: 4px 0; }
+.ai-table-group-head { padding: 5px 7px; font-size: 10px; font-weight: 650; color: var(--accent); letter-spacing: .04em; }
+.ai-table-row { display: flex; align-items: center; gap: 7px; padding: 4px 8px; border-radius: 5px; font-size: 11px; cursor: pointer; }
+.ai-table-row:hover { background: var(--panel-2); }
+.ai-table-kind { font-size: 8px; color: var(--text-faint); border: 1px solid var(--border); border-radius: 3px; padding: 0 3px; }
+.ai-table-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-compose-bar .btn { flex: 0 0 auto; }
+.ai-compose-bar .ai-budget { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
