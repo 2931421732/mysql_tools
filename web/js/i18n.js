@@ -6,7 +6,7 @@ const EN = {
   '查数据': 'Query', '排障': 'Diagnose', '已连接数据源': 'Connected data sources', '其他数据源': 'Other data sources',
   '暂无已连接数据源': 'No connected data sources', '断开链接': 'Disconnect',
   '点击数据库时自动打开表浏览器（关闭后点击库展开左侧表树）': 'Open table browser on database click (off: expand tree)',
-  '全部': 'All', '转时间戳': 'Convert timestamp', '还原原始值': 'Restore raw value',
+  '全部': 'All', '美化': 'Beautify', '转时间戳': 'Convert timestamp', '还原原始值': 'Restore raw value',
   '查询中…': 'Querying…', '空表': 'Empty', '有数据': 'Has data', '大小': 'Size', '查看上下文与预算': 'View context & budget',
   '上下文预算与预览': 'Context budget & preview', '分析错误、日志和源码': 'Diagnose errors, logs & source',
   '让 AI 帮你写 SQL': 'Let AI write SQL', '系统提示 / Schema': 'System prompt / Schema',

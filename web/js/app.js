@@ -6,6 +6,7 @@ import {
 import { icon } from './icons.js';
 import { Grid, gridToCSV, timestampToDate } from './grid.js';
 import { SQLEditor } from './editor.js';
+import { formatSQL } from './sql_format.js';
 import { openAssistant, closeAssistantForConnection } from './ai.js';
 import { setLang, getLang, translateTree } from './i18n.js';
 
@@ -989,6 +990,7 @@ function buildQueryTab(tab, initialSQL) {
   const runSelBtn = h('button', { class: 'btn sm', title: '运行选中 (⇧⌘↩)', html: icon('play') + '<span>选中</span>' });
   const stopBtn = h('button', { class: 'btn sm danger', disabled: true, html: icon('stop') + '<span>停止</span>' });
   const explainBtn = h('button', { class: 'btn sm', title: 'EXPLAIN 当前语句', html: icon('activity') + '<span>解释</span>' });
+  const beautifyBtn = h('button', { class: 'btn sm', title: '美化 SQL（优先美化选中内容，不改变结构）', html: icon('sparkles') + '<span>美化</span>' });
   const limitSel = h('select', { class: 'sel', title: '每次最多返回的行数' },
     ...[100, 500, 1000, 5000].map((n) => h('option', { value: String(n) }, `${n} 行`)));
   limitSel.value = String(tab.maxRows);
@@ -1015,7 +1017,7 @@ function buildQueryTab(tab, initialSQL) {
     h('span', { class: 'conn-chip' }, h('span', { class: 'dot' }), conn?.name || '连接'),
     dbSel,
     h('span', { class: 'spacer' }),
-    runBtn, runSelBtn, stopBtn, explainBtn,
+    runBtn, runSelBtn, stopBtn, explainBtn, beautifyBtn,
     openSqlBtn, sqlFile,
     h('button', { class: 'btn sm', onClick: () => saveCurrentQuery(tab) }, '保存'),
     h('button', { class: 'btn sm', onClick: () => openSavedQueries(tab.connId) }, '已保存'),
@@ -1056,6 +1058,22 @@ function buildQueryTab(tab, initialSQL) {
   runSelBtn.addEventListener('click', () => runQuery(tab, true));
   stopBtn.addEventListener('click', () => cancelQuery(tab));
   explainBtn.addEventListener('click', () => explainQuery(tab));
+  beautifyBtn.addEventListener('click', () => {
+    const ed = tab.editor;
+    if (!ed) return;
+    const sel = ed.getSelection();
+    const selected = sel.text.trim().length > 0;
+    const source = selected ? sel.text : ed.value;
+    if (!source.trim()) { toast('没有可美化的 SQL', 'warn', 2200); return; }
+    let formatted;
+    try { formatted = formatSQL(source); } catch (err) { toast('美化失败：' + err.message, 'err', 5000); return; }
+    if (formatted === source) { toast('SQL 已保持原样（含优化器 Hint 或无需调整）', 'warn', 2600); return; }
+    const start = selected ? sel.start : 0;
+    const end = selected ? sel.end : ed.value.length;
+    ed.replaceRange(start, end, formatted);
+    tab.sql = ed.value;
+    toast(selected ? '已美化选中 SQL（结构未改变）' : 'SQL 已美化（结构未改变）', 'ok', 2400);
+  });
   limitSel.addEventListener('change', () => { tab.maxRows = Number(limitSel.value); });
 
   bindVerticalSplitter(splitter, editorHost, root);

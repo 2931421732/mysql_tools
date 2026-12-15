@@ -98,6 +98,13 @@ export class SQLEditor {
     return { start: this.ta.selectionStart, end: this.ta.selectionEnd, text: this.ta.value.slice(this.ta.selectionStart, this.ta.selectionEnd) };
   }
 
+  replaceRange(start, end, text) {
+    this.ta.focus();
+    this.ta.setRangeText(text, start, end, 'end');
+    this.ta.setSelectionRange(start, start + text.length);
+    this.refresh();
+  }
+
   bind() {
     const ta = this.ta;
     ta.addEventListener('input', () => {
