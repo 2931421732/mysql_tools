@@ -4,12 +4,13 @@ import {
   formatBytes, formatNumber, formatMs, timeAgo, debounce, escapeHtml, openDrawer, closeDrawer,
 } from './dom.js';
 import { icon } from './icons.js';
-import { Grid, gridToCSV } from './grid.js';
+import { Grid, gridToCSV, timestampToDate } from './grid.js';
 import { SQLEditor } from './editor.js';
 import { openAssistant, closeAssistantForConnection } from './ai.js';
 import { setLang, getLang, translateTree } from './i18n.js';
 
 const $ = (sel) => document.querySelector(sel);
+let detailSeq = 0;
 
 const S = {
   version: VERSION,
@@ -1220,6 +1221,7 @@ function renderQueryResults(tab) {
       sortable: false,
       emptyText: '查询没有返回数据',
       onDetail: (row, col) => openCellDetail(tab, row, col),
+      onConvertTimestamp: (row, col) => convertCellTimestamp(tab.queryGrid, row, col),
       onEdit: (row, col, value) => queryUpdateCell(tab, rs, row, col, value),
       onDeleteRow: (row) => queryDeleteRow(tab, rs, row),
       onGenerateSQL: (row, kind) => queryRowSQL(tab, rs, row, kind),
@@ -1486,6 +1488,7 @@ function showDetailPanel(title, text, meta = '') {
   const resizer = h('div', { class: 'detail-resizer' });
   const panel = h('div', { class: 'detail-panel', id: 'cell-detail' }, resizer, head, body);
   document.body.append(panel);
+  panel.querySelector('.detail-head .btn:last-child')?.addEventListener('click', () => { detailSeq++; });
   resizer.addEventListener('mousedown', (e) => {
     e.preventDefault();
     const move = (ev) => { panel.style.height = Math.max(140, Math.min(window.innerHeight * 0.75, window.innerHeight - ev.clientY)) + 'px'; };
@@ -1496,6 +1499,7 @@ function showDetailPanel(title, text, meta = '') {
 }
 
 async function openCellDetail(tab, row, col) {
+  const seq = ++detailSeq;
   const grid = tab.kind === 'query' ? tab.queryGrid : tab.grid;
   const columns = grid?.columns || [];
   const values = grid?.rows?.[row];
@@ -1503,6 +1507,8 @@ async function openCellDetail(tab, row, col) {
   const column = columns[col].name;
   let text = values[col] === null || values[col] === undefined ? '' : String(values[col]);
   let meta = '';
+  const title = `${tab.table || 'query'}.${column} · row ${row + 1}`;
+  showDetailPanel(title, text || '(NULL)', '加载中…');
   const r = tab.rowsData;
   if (tab.kind === 'table' && r && r.primaryKey?.length) {
     const pk = {};
@@ -1535,8 +1541,17 @@ async function openCellDetail(tab, row, col) {
       meta = `完整值读取失败：${err.message}（显示截断值）`;
     }
   }
-  const title = `${tab.table || 'query'}.${column} · row ${row + 1}`;
+  if (seq !== detailSeq) return;
   showDetailPanel(title, text || '(NULL)', meta);
+}
+
+function convertCellTimestamp(grid, row, col) {
+  if (!grid || !grid.rows?.[row]) return;
+  const raw = grid.rows[row][col];
+  const date = timestampToDate(raw);
+  if (!date) { toast('当前单元格不是 10~16 位时间戳', 'warn', 2500); return; }
+  grid.setCellDisplay(row, col, date);
+  toast('已转换为日期（仅显示，不修改数据库）', 'ok', 2600);
 }
 
 function renderTableActions(tab) {
@@ -1560,7 +1575,7 @@ function renderTableActions(tab) {
     if (!sel || sel.row < 0 || sel.col < 0) { toast('请先选择一个单元格', 'warn', 2400); return; }
     openCellDetail(tab, sel.row, sel.col);
   } });
-  const whereBtn = h('button', { class: 'btn sm', title: 'WHERE 条件（字段可手动输入）', html: icon('filter') + `<span>WHERE${tab.filters?.length ? ' ' + tab.filters.length : ''}</span>`, onClick: () => {
+  const whereBtn = h('button', { class: 'btn sm', title: 'WHERE 条件（字段可手动输入）', html: icon('filter') + `<span>WHERE${(tab.filters || []).filter((f) => !f.disabled).length ? ' ' + (tab.filters || []).filter((f) => !f.disabled).length : ''}</span>`, onClick: () => {
     tab.filterOpen = !tab.filterOpen;
     renderTableActions(tab);
     renderTableContent(tab);
@@ -1613,6 +1628,10 @@ function renderTableHead(tab) {
   tab.badgesEl.append(h('span', { class: 'badge ' + (type === 'VIEW' ? 'view' : 'table') }, type === 'VIEW' ? 'VIEW' : 'TABLE'));
   if (engine) tab.badgesEl.append(h('span', { class: 'badge engine' }, engine));
   if (rows) tab.badgesEl.append(h('span', { class: 'badge engine' }, '~' + formatNumber(rows) + ' 行'));
+  if (d) {
+    tab.badgesEl.append(h('span', { class: 'badge engine' + (d.empty ? ' badge-empty' : '') }, d.empty ? '空表' : '有数据'));
+    tab.badgesEl.append(h('span', { class: 'badge engine', title: '数据 + 索引长度' }, `大小 ${formatBytes((d.dataLength || 0) + (d.indexLength || 0))}`));
+  }
   if (comment) tab.badgesEl.append(h('span', { class: 'badge engine', title: comment }, comment.length > 18 ? comment.slice(0, 18) + '…' : comment));
 }
 
@@ -1620,7 +1639,12 @@ async function loadTableRows(tab) {
   const seq = ++tab.loadSeq;
   tab.loadingRows = true;
   tab.rowsError = '';
+  setStatus(connById(tab.connId)?.name, tab.db, '查询中…', '');
   if (!tab.rowsData) renderTableContent(tab);
+  else {
+    tab.contentEl.querySelector('.querying-bar')?.remove();
+    tab.contentEl.prepend(h('div', { class: 'querying-bar' }, h('span', { class: 'spinner' }), '查询中…'));
+  }
   try {
     const body = {
       database: tab.db,
@@ -1698,6 +1722,7 @@ function renderTableData(tab) {
     onGenerateSQL: (row, kind) => generateRowSQL(tab, row, kind),
     onAskAI: (row) => askAIForRow(tab, row),
     onDetail: (row, col) => openCellDetail(tab, row, col),
+    onConvertTimestamp: (row, col) => convertCellTimestamp(tab.grid, row, col),
     canEdit: () => editable,
   });
   tab.grid = grid;
@@ -1747,6 +1772,7 @@ function effectiveTableSQL(tab) {
   const f = tab.filters || [];
   for (let i = 0; i < f.length; i++) {
     const x = f[i];
+    if (x.disabled) continue;
     if (!x.column) continue;
     const col = ident(x.column);
     let cond = '';
@@ -1770,7 +1796,7 @@ function effectiveTableSQL(tab) {
       if (String(x.value || '').trim() === '') continue;
       cond = `${col} ${op} ${mysqlQuote(x.value)}`;
     }
-    parts.push((i > 0 ? (x.connector === 'or' ? ' OR ' : ' AND ') : '') + cond);
+    parts.push((parts.length > 0 ? (x.connector === 'or' ? ' OR ' : ' AND ') : '') + cond);
   }
   let sql = `SELECT * FROM ${ident(tab.db)}.${ident(tab.table)}`;
   if (parts.length) sql += ' WHERE ' + parts.join('');
@@ -1813,6 +1839,9 @@ function buildFilterEditor(tab) {
       return;
     }
     draft.filters.forEach((f, i) => {
+      const enabled = h('input', { type: 'checkbox', class: 'fb-enable', title: '勾选启用此条件' });
+      enabled.checked = !f.disabled;
+      enabled.addEventListener('change', () => { f.disabled = !enabled.checked; renderConditions(); });
       const colSel = h('input', { class: 'fb-select fb-col-input', title: '字段（可输入搜索）', list: 'filter-fields-' + tab.id, value: f.column, placeholder: '字段', spellcheck: 'false' });
       colSel.addEventListener('input', () => { f.column = colSel.value.trim(); });
       const opSel = h('select', { class: 'fb-select', title: '运算符' }, ...ops.map(([v, l]) => h('option', { value: v }, l)));
@@ -1820,6 +1849,7 @@ function buildFilterEditor(tab) {
       const connector = h('select', { class: 'fb-select fb-connector', title: '与上一条件的连接' },
         h('option', { value: 'and' }, 'AND'), h('option', { value: 'or' }, 'OR'));
       connector.value = f.connector === 'or' ? 'or' : 'and';
+      connector.disabled = !!f.disabled;
       connector.addEventListener('change', () => { f.connector = connector.value; });
       const value1 = h('input', { class: 'fb-input', placeholder: '值', spellcheck: 'false' });
       value1.value = f.value || '';
@@ -1837,8 +1867,10 @@ function buildFilterEditor(tab) {
       syncInputs();
       const rm = h('button', { class: 'btn ghost sm icon', title: '删除条件', html: icon('x') });
       rm.addEventListener('click', () => { draft.filters.splice(i, 1); renderConditions(); });
-      condBox.append(h('div', { class: 'fb-row' },
-        i > 0 ? connector : h('span', { class: 'fb-connector faint' }, 'WHERE'),
+      const hasPrevious = draft.filters.slice(0, i).some((x) => !x.disabled);
+      condBox.append(h('div', { class: 'fb-row' + (f.disabled ? ' fb-disabled' : '') },
+        enabled,
+        hasPrevious ? connector : h('span', { class: 'fb-connector faint' }, 'WHERE'),
         colSel, opSel, values, rm));
     });
   };
@@ -1862,7 +1894,7 @@ function buildFilterEditor(tab) {
   };
 
   const addCond = h('button', { class: 'btn sm', html: icon('plus') + '<span>添加条件</span>' });
-  addCond.addEventListener('click', () => { draft.filters.push({ column: cols[0], op: '=', value: '', value2: '', connector: 'and' }); renderConditions(); });
+  addCond.addEventListener('click', () => { draft.filters.push({ column: '', op: '=', value: '', value2: '', connector: 'and' }); renderConditions(); });
   const addSort = h('button', { class: 'btn sm', html: icon('plus') + '<span>添加排序</span>' });
   addSort.addEventListener('click', () => {
     if (draft.order.length >= 3) { toast('最多 3 个排序字段', 'warn', 2000); return; }
@@ -1875,6 +1907,12 @@ function buildFilterEditor(tab) {
     const filters = [];
     for (const f of draft.filters) {
       f.column = String(f.column || '').trim();
+      if (f.disabled) {
+        const entry = { column: f.column, op: f.op, value: f.value || '', value2: f.value2 || '', connector: f.connector === 'or' ? 'or' : 'and', disabled: true };
+        if (Array.isArray(f.values)) entry.values = f.values;
+        filters.push(entry);
+        continue;
+      }
       if (!f.column) continue;
       if (!cols.includes(f.column)) { toast(`没有字段「${f.column}」`, 'warn', 2400); return; }
       const value = String(f.value || '').trim();

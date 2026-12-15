@@ -80,6 +80,7 @@ type TableDetail struct {
 	ForeignKeys []ForeignKey  `json:"foreignKeys"`
 	PrimaryKey  []string      `json:"primaryKey"`
 	DDL         string        `json:"ddl"`
+	Empty       bool          `json:"empty"`
 }
 
 type Process struct {
@@ -170,7 +171,7 @@ func (s *Session) Objects(ctx context.Context, db string) ([]Object, error) {
 		return nil, err
 	}
 	// Stored routines, triggers and events are first-class objects too; they
-		// are listed after tables/views so the tree keeps its usual shape.
+	// are listed after tables/views so the tree keeps its usual shape.
 	for _, q := range []struct{ sql, kind string }{
 		{`SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=? ORDER BY ROUTINE_NAME`, ""},
 		{`SELECT TRIGGER_NAME, 'TRIGGER' FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? ORDER BY TRIGGER_NAME`, ""},
@@ -406,6 +407,12 @@ func (s *Session) TableDetail(ctx context.Context, db, table string) (*TableDeta
 	}
 	if d.DDL, err = s.ddl(ctx, db, table); err != nil {
 		d.DDL = ""
+	}
+	// Exact emptiness check without COUNT(*): a single indexed/limited probe.
+	var probe int
+	if err := s.conn.QueryRowContext(ctx,
+		"SELECT 1 FROM "+QuoteIdent(db)+"."+QuoteIdent(table)+" LIMIT 1").Scan(&probe); err == sql.ErrNoRows {
+		d.Empty = true
 	}
 	return &d, nil
 }

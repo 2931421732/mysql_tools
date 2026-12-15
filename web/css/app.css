@@ -935,3 +935,11 @@ html.native-shell .modal-overlay { padding-top: 50px; }
 .tb-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tb-item-meta { font-size: 9.5px; color: var(--text-faint); }
 .tb-nav-row .tt-subtab { height: 34px; padding: 0 10px; }
+
+/* filter disabled + querying indicator */
+.fb-row .fb-enable { width: 13px; height: 13px; accent-color: var(--accent); flex: 0 0 auto; }
+.fb-row.fb-disabled { opacity: .55; }
+.fb-row.fb-disabled .fb-input, .fb-row.fb-disabled .fb-select { background: var(--bg-soft); }
+.querying-bar { display: flex; align-items: center; gap: 7px; padding: 5px 10px; font-size: 11px; color: var(--accent); background: var(--accent-dim); border-bottom: 1px solid var(--accent-line); }
+.querying-bar .spinner { width: 12px; height: 12px; }
+.badge-empty { color: var(--orange); border-color: rgba(240, 163, 94, .35); }

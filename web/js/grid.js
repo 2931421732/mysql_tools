@@ -17,6 +17,7 @@ export class Grid {
     this.editable = false;
     this.emptyText = opts.emptyText || '没有数据';
     this._raf = 0;
+    this.cellOverrides = new Map();
 
     host.classList.add('grid');
     host.innerHTML = `
@@ -53,6 +54,7 @@ export class Grid {
     this.timestampDisplay = !!timestampDisplay;
     if (emptyText) this.emptyText = emptyText;
     this.selected = { row: -1, col: -1 };
+    this.cellOverrides = new Map();
     if (changed || !this.widths.length) this.computeWidths();
     this.body.scrollTop = 0;
     this.body.scrollLeft = 0;
@@ -111,7 +113,11 @@ export class Grid {
     });
   }
 
-  cellText(value, col = null) {
+  cellText(value, col = null, row = -1, ci = -1) {
+    if (row >= 0 && ci >= 0) {
+      const key = row + ':' + ci;
+      if (this.cellOverrides.has(key)) return this.cellOverrides.get(key);
+    }
     if (value === null || value === undefined) return 'NULL';
     const formatted = this.timestampText(value, col);
     if (formatted) return formatted;
@@ -171,10 +177,11 @@ export class Grid {
       for (let c = 0; c < this.columns.length; c++) {
         const col = this.columns[c];
         const value = row[c];
-        const text = this.cellText(value, col);
+        const text = this.cellText(value, col, r, c);
         const raw = value === null || value === undefined ? 'NULL' : String(value);
         const rawText = this.cellText(value);
-        const title = text !== rawText && text.length > 0
+        const overridden = this.cellOverrides.has(r + ':' + c);
+        const title = (overridden || text !== rawText) && text.length > 0
           ? `${text} · raw: ${raw.slice(0, 300)}`
           : (text.length > 40 ? text.slice(0, 400) : '');
         html += `<div class="${this.cellClasses(value, col, r, c)}" data-row="${r}" data-col="${c}" style="width:${this.widths[c]}px"${title ? ` title="${escapeHtml(title)}"` : ''}>${escapeHtml(text)}</div>`;
@@ -259,11 +266,22 @@ export class Grid {
     input.addEventListener('blur', () => finish(true));
   }
 
+  setCellDisplay(row, col, text) {
+    this.cellOverrides.set(row + ':' + col, String(text));
+    this.renderRows();
+  }
+
+  clearCellDisplay(row, col) {
+    this.cellOverrides.delete(row + ':' + col);
+    this.renderRows();
+  }
+
   updateCell(row, col, value) {
     this.rows[row][col] = value;
+    this.cellOverrides.delete(row + ':' + col);
     const cell = this.canvas.querySelector(`.gc[data-row="${row}"][data-col="${col}"]`);
     if (!cell) return;
-    cell.textContent = this.cellText(value, this.columns[col]);
+    cell.textContent = this.cellText(value, this.columns[col], row, col);
     cell.className = this.cellClasses(value, this.columns[col], row, col);
   }
 
@@ -276,6 +294,15 @@ export class Grid {
     const value = this.rows[hit.row][hit.col];
     if (this.opts.onDetail) {
       items.push({ label: '查看详情', icon: 'file', action: () => this.opts.onDetail(hit.row, hit.col) });
+      items.push({ sep: true });
+    }
+    if (this.opts.onConvertTimestamp) {
+      const key = hit.row + ':' + hit.col;
+      if (this.cellOverrides.has(key)) {
+        items.push({ label: '还原原始值', icon: 'clock', action: () => this.clearCellDisplay(hit.row, hit.col) });
+      } else {
+        items.push({ label: '转时间戳', icon: 'clock', action: () => this.opts.onConvertTimestamp(hit.row, hit.col) });
+      }
       items.push({ sep: true });
     }
     items.push({ label: '复制单元格', icon: 'copy', shortcut: '⌘C', action: () => copyText(value === null ? '' : String(value)) });
@@ -376,4 +403,19 @@ export function gridToCSV(columns, rows) {
   };
   return '\ufeff' + columns.map((c) => esc(c.name)).join(',') + '\n' +
     rows.map((r) => r.map(esc).join(',')).join('\n') + '\n';
+}
+
+
+export function timestampToDate(value) {
+  if (value === null || value === undefined) return null;
+  const raw = String(value).trim();
+  if (!/^\d{10,16}$/.test(raw)) return null;
+  let ms;
+  if (raw.length >= 13) ms = Number(raw.slice(0, 13));
+  else ms = Number(raw) * 1000;
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime()) || d.getFullYear() < 2000 || d.getFullYear() > 2100) return null;
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }

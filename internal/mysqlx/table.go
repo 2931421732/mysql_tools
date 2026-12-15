@@ -25,6 +25,7 @@ type RowFilter struct {
 	// comma no longer has to be split.
 	Values    []string `json:"values,omitempty"`
 	Connector string   `json:"connector,omitempty"` // and (default) | or
+	Disabled  bool     `json:"disabled,omitempty"`
 }
 
 type RowOrder struct {
@@ -52,12 +53,12 @@ type RowsResult struct {
 	// ReadOnly is set when no usable row identity exists.
 	ReadOnly       bool   `json:"readOnly"`
 	ReadOnlyReason string `json:"readOnlyReason,omitempty"`
-	Total      *int64   `json:"total"`
-	Truncated  bool     `json:"truncated"`
-	DurationMS int64    `json:"durationMs"`
-	Type       string   `json:"type"`
-	Engine     string   `json:"engine"`
-	Comment    string   `json:"comment"`
+	Total          *int64 `json:"total"`
+	Truncated      bool   `json:"truncated"`
+	DurationMS     int64  `json:"durationMs"`
+	Type           string `json:"type"`
+	Engine         string `json:"engine"`
+	Comment        string `json:"comment"`
 	// EffectiveSQL is the exact statement the server ran, with the filters,
 	// ordering and paging applied. The UI shows this instead of re-implementing
 	// the predicate builder in JavaScript, where the parentheses used to differ
@@ -153,8 +154,8 @@ func (s *Session) Rows(ctx context.Context, req RowsRequest) (*RowsResult, error
 		// Report the statement that actually ran; the frontend must not rebuild
 		// the predicate itself, because a hand-built copy can nest AND/OR
 		// differently and then query something else than what it displays.
-		EffectiveSQL: FormatSQL(sqlText, qargs),
-		ReadOnly:     len(pk) == 0,
+		EffectiveSQL:   FormatSQL(sqlText, qargs),
+		ReadOnly:       len(pk) == 0,
 		ReadOnlyReason: keyNote,
 	}
 	_ = s.conn.QueryRowContext(ctx,
@@ -451,7 +452,11 @@ func buildWhere(cols map[string]TableColumn, filters []RowFilter) (string, []any
 	}
 	args := make([]any, 0, len(filters))
 	expr := ""
-	for i, f := range filters {
+	active := 0
+	for _, f := range filters {
+		if f.Disabled {
+			continue
+		}
 		if _, ok := cols[f.Column]; !ok {
 			return "", nil, fmt.Errorf("unknown filter column %q", f.Column)
 		}
@@ -501,8 +506,9 @@ func buildWhere(cols map[string]TableColumn, filters []RowFilter) (string, []any
 		default:
 			return "", nil, fmt.Errorf("unsupported filter operator %q", f.Op)
 		}
-		if i == 0 {
+		if active == 0 {
 			expr = "(" + cond + ")"
+			active++
 			continue
 		}
 		connector := strings.ToLower(strings.TrimSpace(f.Connector))
@@ -510,6 +516,10 @@ func buildWhere(cols map[string]TableColumn, filters []RowFilter) (string, []any
 			connector = "and"
 		}
 		expr = "(" + expr + " " + strings.ToUpper(connector) + " (" + cond + "))"
+		active++
+	}
+	if active == 0 {
+		return "", nil, nil
 	}
 	return " WHERE " + expr, args, nil
 }
