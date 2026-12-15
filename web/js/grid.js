@@ -201,7 +201,6 @@ export class Grid {
     const hit = this.cellFromEvent(e);
     if (!hit) return;
     this.select(hit.row, hit.col);
-    if (this.opts.onSelect) this.opts.onSelect(hit.row, hit.col);
   }
 
   select(row, col) {
@@ -214,6 +213,7 @@ export class Grid {
       const rowEl = cell.closest('.grid-row');
       if (rowEl) rowEl.classList.add('selected');
     }
+    if (this.opts.onSelect && row >= 0 && col >= 0) this.opts.onSelect(row, col);
   }
 
   onDblClick(e) {

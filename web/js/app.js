@@ -1221,6 +1221,7 @@ function renderQueryResults(tab) {
       sortable: false,
       emptyText: '查询没有返回数据',
       onDetail: (row, col) => openCellDetail(tab, row, col),
+      onSelect: (row, col) => refreshOpenDetail(tab, row, col),
       onConvertTimestamp: (row, col) => convertCellTimestamp(tab.queryGrid, row, col),
       onEdit: (row, col, value) => queryUpdateCell(tab, rs, row, col, value),
       onDeleteRow: (row) => queryDeleteRow(tab, rs, row),
@@ -1498,6 +1499,10 @@ function showDetailPanel(title, text, meta = '') {
   });
 }
 
+function refreshOpenDetail(tab, row, col) {
+  if (document.getElementById('cell-detail')) openCellDetail(tab, row, col);
+}
+
 async function openCellDetail(tab, row, col) {
   const seq = ++detailSeq;
   const grid = tab.kind === 'query' ? tab.queryGrid : tab.grid;
@@ -1722,6 +1727,7 @@ function renderTableData(tab) {
     onGenerateSQL: (row, kind) => generateRowSQL(tab, row, kind),
     onAskAI: (row) => askAIForRow(tab, row),
     onDetail: (row, col) => openCellDetail(tab, row, col),
+    onSelect: (row, col) => refreshOpenDetail(tab, row, col),
     onConvertTimestamp: (row, col) => convertCellTimestamp(tab.grid, row, col),
     canEdit: () => editable,
   });
