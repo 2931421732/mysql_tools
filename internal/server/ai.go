@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -192,21 +193,44 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, err)
 		return
 	}
-	messages := []ai.Message{{Role: "system", Content: ctxInfo.System}}
-	messages = append(messages, ai.HistoryMessages(req.Messages)...)
-	client := ai.NewProviderClient(profile)
 	ctx, cancel := context.WithTimeout(r.Context(), 100*time.Second)
 	defer cancel()
 	started := time.Now()
-	content, usage, err := client.Chat(ctx, messages, 0.2, 1800)
-	if err != nil {
-		fail(w, http.StatusBadGateway, err)
-		return
+	einoEligible := einoToolsEligible(profile, mode, sess)
+	usedEino := false
+	var content string
+	var usage ai.Usage
+	// Internal NavMini tool mode: Eino ADK drives a bounded, read-only MySQL
+	// evidence loop for the default OpenAI-compatible Chat protocol. If the
+	// provider/proxy rejects tool calling (or any Eino error occurs), fall back
+	// to the legacy JSON prompt path below.
+	if einoEligible {
+		if c, u, e8 := s.runEinoSQLAgent(ctx, profile, req, ctxInfo, sess); e8 == nil {
+			content, usage, usedEino = c, u, true
+		} else {
+			log.Printf("eino sql agent unavailable, falling back to legacy prompt: %v", e8)
+		}
+	}
+	client := ai.NewProviderClient(profile)
+	legacySystem := ctxInfo.System
+	if einoEligible {
+		legacySystem = strings.TrimSuffix(legacySystem, "\n\n"+ai.ToolPrompt())
+	}
+	messages := []ai.Message{{Role: "system", Content: legacySystem}}
+	messages = append(messages, ai.HistoryMessages(req.Messages)...)
+	if !usedEino {
+		content, usage, err = client.Chat(ctx, messages, 0.2, 1800)
+		if err != nil {
+			fail(w, http.StatusBadGateway, err)
+			return
+		}
 	}
 	reply := ai.ParseReply(content)
 	// One controlled read-only inspection round: the model may ask for up to
 	// two SELECTs (LIMIT 50), whose results are fed back before the final SQL.
-	if sess != nil && mode == "query" && reply.SQL == "" && len(reply.Inspect) > 0 && timeUntil(ctx) > 15*time.Second {
+	// Eino already has native tools, so this legacy round is only for the
+	// legacy JSON path.
+	if !usedEino && sess != nil && mode == "query" && reply.SQL == "" && len(reply.Inspect) > 0 && timeUntil(ctx) > 15*time.Second {
 		probeText, used := runInspect(r.Context(), sess, req.CurrentDatabase, reply.Inspect)
 		if used > 0 {
 			messages = append(messages, ai.Message{Role: "assistant", Content: content})
@@ -235,6 +259,14 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 		"mode": mode, "schemaTables": ctxInfo.SchemaTables, "schemaTruncated": ctxInfo.SchemaTruncated,
 		"contextChars": aiChars(ctxInfo.System), "contextTokens": midTokens(ctxInfo.System),
 	}
+
+	engine := "legacy"
+	if usedEino {
+		engine = "eino"
+	} else if einoEligible {
+		engine = "legacy-fallback"
+	}
+	payload["engine"] = engine
 	if reply.SQL != "" {
 		// The execute endpoint accepts only SQL the model just produced: the
 		// token binds this exact statement to the current 10-minute window.

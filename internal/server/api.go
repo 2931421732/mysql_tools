@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -113,6 +114,23 @@ func (s *Server) handleDeleteConnection(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// resolveConnectionSecrets fills saved secrets for "test connection" and
+// database discovery without ever returning those secrets to the browser.
+func (s *Server) resolveConnectionSecrets(in *config.Connection) {
+	if in.Password != "" || in.ID == "" {
+		return
+	}
+	if saved, ok := s.store.Raw(in.ID); ok {
+		in.Password = saved.Password
+		if in.SSH.Password == "" {
+			in.SSH.Password = saved.SSH.Password
+		}
+		if in.SSH.Passphrase == "" {
+			in.SSH.Passphrase = saved.SSH.Passphrase
+		}
+	}
+}
+
 func (s *Server) handleTestConnection(w http.ResponseWriter, r *http.Request) {
 	if !requirePost(w, r) {
 		return
@@ -123,27 +141,86 @@ func (s *Server) handleTestConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in := payload.toConnection()
-	if in.Password == "" && in.ID != "" {
-		if saved, ok := s.store.Raw(in.ID); ok {
-			in.Password = saved.Password
-			if in.SSH.Password == "" {
-				in.SSH.Password = saved.SSH.Password
-			}
-		}
-	}
+	s.resolveConnectionSecrets(&in)
 	started := time.Now()
-	sess, err := s.mgr.Open(in, "")
+	// Use a dedicated session: testing/editing a connection must never touch
+	// the shared session used by open tabs.
+	sess, err := s.mgr.OpenDedicated(in, "")
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return
 	}
 	info := sess.ServerInfo()
-	sess.Close()
+	s.mgr.Close(sess.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"server":  info,
 		"latency": time.Since(started).Milliseconds(),
 	})
+}
+
+// handleConnectionDatabases lists databases for the unsaved connection form.
+// It opens a dedicated, short-lived session and never saves connection data.
+func (s *Server) handleConnectionDatabases(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var payload connectionPayload
+	if err := decodeJSON(r, &payload); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	in := payload.toConnection()
+	if in.Host == "" || in.User == "" {
+		fail(w, http.StatusBadRequest, errors.New("host and user are required"))
+		return
+	}
+	s.resolveConnectionSecrets(&in)
+	started := time.Now()
+	sess, err := s.mgr.OpenDedicated(in, "")
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	defer s.mgr.Close(sess.ID)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	dbs, err := sess.Databases(ctx)
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"databases": dbs,
+		"server":    sess.ServerInfo(),
+		"latency":   time.Since(started).Milliseconds(),
+	})
+}
+
+func (s *Server) handleReconnectSession(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var req struct {
+		ConnectionID string `json:"connectionId"`
+		Database     string `json:"database"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	conn, ok := s.store.Raw(req.ConnectionID)
+	if !ok {
+		fail(w, http.StatusNotFound, errors.New("connection not found"))
+		return
+	}
+	sess, err := s.mgr.Reconnect(conn, req.Database)
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess.View())
 }
 
 func (s *Server) handleOpenSession(w http.ResponseWriter, r *http.Request) {
@@ -167,6 +244,19 @@ func (s *Server) handleOpenSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return
+	}
+	// Opening a new tab can hit an existing shared session whose socket died
+	// while the app was idle (VPN, sleep, network switch). Check it cheaply and
+	// force a fresh session before handing it to the client.
+	pingCtx, pingCancel := context.WithTimeout(r.Context(), 2*time.Second)
+	healthy := sess.Healthy(pingCtx)
+	pingCancel()
+	if !healthy {
+		sess, err = s.mgr.Reconnect(conn, req.Database)
+		if err != nil {
+			fail(w, http.StatusBadGateway, err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, sess.View())
 }
@@ -280,6 +370,10 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	if runErr != nil && (mysqlx.IsConnectionLost(runErr) || mysqlx.IsSessionClosed(runErr)) {
+		fail(w, http.StatusBadGateway, runErr)
+		return
+	}
 	payload := map[string]any{
 		"results":  results,
 		"duration": elapsed,

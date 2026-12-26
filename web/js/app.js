@@ -7,7 +7,7 @@ import { icon } from './icons.js';
 import { Grid, gridToCSV, timestampToDate } from './grid.js';
 import { SQLEditor } from './editor.js';
 import { formatSQL } from './sql_format.js';
-import { openAssistant, closeAssistantForConnection } from './ai.js';
+import { openAssistant, closeAssistantForConnection, adoptAssistantSession } from './ai.js';
 import { setLang, getLang, translateTree } from './i18n.js';
 
 const $ = (sel) => document.querySelector(sel);
@@ -181,22 +181,121 @@ async function ensureTabSession(tab) {
   return tab.opening;
 }
 
-function isStaleSession(err) {
-  // The server tags expired sessions with a stable code; the message check
-  // stays as a fallback for older builds and driver-level errors.
-  if (err && (err.code === 'SESSION_EXPIRED' || err.code === 'SESSION_REQUIRED')) return true;
+function isConnectionLostError(err) {
+  if (err && err.code === 'DB_CONN_LOST') return true;
   const msg = (err && err.message) || '';
-  return /session not found|session is closed|bad connection|invalid connection|connection is already closed/i.test(msg);
+  return /connection is already closed|invalid connection|bad connection|broken pipe|connection reset|use of closed network connection|unexpected eof|network is unreachable|no route to host|connection refused|i\/o timeout|connection timed out|server has gone away|lost connection to mysql server|mysql server has gone away/i.test(msg);
 }
 
-async function withTabSession(tab, fn) {
-  try {
-    return await fn(await ensureTabSession(tab));
-  } catch (err) {
-    if (!isStaleSession(err)) throw err;
-    tab.sessionId = null;
-    tab.opening = null;
-    return await fn(await ensureTabSession(tab));
+function isSessionExpiredError(err) {
+  if (err && (err.code === 'SESSION_EXPIRED' || err.code === 'SESSION_REQUIRED')) return true;
+  const msg = (err && err.message) || '';
+  return /session not found|session is closed/i.test(msg);
+}
+
+function isStaleSession(err) {
+  // The server tags expired sessions/connection loss with stable codes; the
+  // message checks remain as a fallback for older builds.
+  return isConnectionLostError(err) || isSessionExpiredError(err);
+}
+
+function adoptSharedSession(connId, view) {
+  if (!view || !view.id) return view;
+  const cs = connState(connId);
+  cs.sessionId = view.id;
+  cs.connected = true;
+  cs.server = view.server;
+  cs.opening = null;
+  cs.error = null;
+  for (const tab of S.tabs) {
+    if (tab.connId === connId && tab.sessionId) tab.sessionId = view.id;
+  }
+  adoptAssistantSession(connId, view.id);
+  // Metadata read before a network failure may be stale; reload lazily.
+  cs.objects.clear();
+  for (const key of [...S.tableDetails.keys()]) {
+    if (key.startsWith(connId + '|')) S.tableDetails.delete(key);
+  }
+  renderTree();
+  if (activeTab()?.connId === connId) updateStatusForTab(activeTab());
+  return view.id;
+}
+
+const reconnectPromises = new Map();
+const refreshPromises = new Map();
+
+async function reconnectSharedSession(connId, database = '') {
+  if (reconnectPromises.has(connId)) return reconnectPromises.get(connId);
+  const p = (async () => {
+    const view = await apiPost('/api/session/reconnect', { connectionId: connId, database: database || '' });
+    return adoptSharedSession(connId, view);
+  })();
+  reconnectPromises.set(connId, p);
+  try { return await p; } finally {
+    if (reconnectPromises.get(connId) === p) reconnectPromises.delete(connId);
+  }
+}
+
+async function refreshSharedSession(connId, database = '') {
+  if (refreshPromises.has(connId)) return refreshPromises.get(connId);
+  const p = (async () => {
+    const view = await apiPost('/api/session/open', { connectionId: connId, database: database || '' });
+    return adoptSharedSession(connId, view);
+  })();
+  refreshPromises.set(connId, p);
+  try { return await p; } finally {
+    if (refreshPromises.get(connId) === p) refreshPromises.delete(connId);
+  }
+}
+
+async function withTabSession(tab, fn, opts = {}) {
+  let sid = await ensureTabSession(tab);
+  let retried = false;
+  for (;;) {
+    try {
+      return await fn(sid);
+    } catch (err) {
+      if (!isStaleSession(err) || retried) throw err;
+      const lost = isConnectionLostError(err);
+      // DB_CONN_LOST: the socket/request may have reached MySQL before it
+      // dropped. Reconnect automatically, but only re-run a potentially
+      // mutating operation after the user confirms (or when it is a read).
+      const newSid = lost
+        ? await reconnectSharedSession(tab.connId, tab.db || '')
+        : await refreshSharedSession(tab.connId, tab.db || '');
+      const mayWrite = !!opts.confirmRetry;
+      if (lost && mayWrite) {
+        const ok = await confirmDialog({
+          title: '连接已重新建立',
+          message: '连接因网络异常中断，本次操作的结果可能已经生效。<br><span class="faint">建议先刷新确认数据；是否仍要重新执行本次操作？</span>',
+          confirmText: '重试操作',
+          danger: true,
+        });
+        if (!ok) {
+          const e = new Error('连接已重新建立；本次操作未重试，请刷新确认后手动操作');
+          e.code = 'RETRY_CANCELLED';
+          throw e;
+        }
+        return await fn(newSid);
+      }
+      sid = newSid;
+      retried = true;
+    }
+  }
+}
+
+
+async function withTreeSession(connId, fn, database = '') {
+  let retried = false;
+  for (;;) {
+    try {
+      return await fn(await ensureTreeSession(connId));
+    } catch (err) {
+      if (!isStaleSession(err) || retried) throw err;
+      if (isConnectionLostError(err)) await reconnectSharedSession(connId, database || '');
+      else await refreshSharedSession(connId, database || '');
+      retried = true;
+    }
   }
 }
 
@@ -223,8 +322,7 @@ function tableCacheKey(connId, db, table) { return `${connId}|${db}|${table}`; }
 async function refreshDatabase(connId, dbName) {
   const cs = connState(connId);
   try {
-    const sid = await ensureTreeSession(connId);
-    const objs = await apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(dbName)}`);
+    const objs = await withTreeSession(connId, (sid) => apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(dbName)}`), dbName);
     cs.objects.set(dbName, objs);
     for (const key of [...S.tableDetails.keys()]) {
       if (key.startsWith(`${connId}|${dbName}|`)) S.tableDetails.delete(key);
@@ -491,9 +589,8 @@ async function toggleConn(connId) {
   cs.error = null;
   renderTree();
   try {
-    const sid = await ensureTreeSession(connId);
-    cs.databases = await apiGet('/api/databases?session=' + encodeURIComponent(sid));
-    if (!cs.sessionId) cs.sessionId = sid;
+    cs.databases = await withTreeSession(connId, (sid) => apiGet('/api/databases?session=' + encodeURIComponent(sid)));
+    if (!cs.sessionId) cs.sessionId = connState(connId).sessionId;
   } catch (err) {
     cs.error = err.message;
     cs.expanded = false;
@@ -517,8 +614,7 @@ async function openTableDrawer(connId, dbName) {
   if (cs.objects.has(dbName) || cs.loadingObjects.has(dbName)) return;
   cs.loadingObjects.add(dbName);
   try {
-    const sid = await ensureTreeSession(connId);
-    const objects = await apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(dbName)}`);
+    const objects = await withTreeSession(connId, (sid) => apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(dbName)}`), dbName);
     cs.objects.set(dbName, objects);
   } catch (err) {
     toast(`加载 ${dbName} 失败：${err.message}`, 'err', 5000);
@@ -671,8 +767,7 @@ function buildTableBrowserTab(tab) {
     paint();
     cs.loadingObjects.add(tab.db);
     try {
-      const sid = await ensureTreeSession(tab.connId);
-      const objects = await apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(tab.db)}`);
+      const objects = await withTreeSession(tab.connId, (sid) => apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(tab.db)}`), tab.db);
       cs.objects.set(tab.db, objects);
     } catch (err) { toast(`加载 ${tab.db} 失败：${err.message}`, 'err', 5000); }
     finally {
@@ -702,8 +797,7 @@ async function toggleDb(connId, dbName, forceLoad = false) {
   renderTree();
   if (cs.objects.has(dbName) && !forceLoad) return;
   try {
-    const sid = await ensureTreeSession(connId);
-    const objs = await apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(dbName)}`);
+    const objs = await withTreeSession(connId, (sid) => apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(dbName)}`), dbName);
     cs.objects.set(dbName, objs);
   } catch (err) {
     toast(`加载 ${dbName} 失败：${err.message}`, 'err', 5000);
@@ -1147,7 +1241,7 @@ async function executeSQL(tab, sql) {
   try {
     const res = await withTabSession(tab, (sid) => apiPost('/api/query', {
       session: sid, sql, database: tab.db || '', maxRows: tab.maxRows, queryId,
-    }));
+    }), { confirmRetry: true });
     tab.results = res.results || [];
     tab.error = res.error || '';
     tab.duration = res.duration;
@@ -1262,7 +1356,7 @@ function renderQueryResults(tab) {
           const res = await withTabSession(tab, (sid) => apiPost('/api/query', {
             session: sid, sql: entry.rs.statement, database: tab.db,
             maxRows: S.settings.maxRows, offset: (entry.rs.offset || 0) + entry.rs.rowCount,
-          }));
+          }), { confirmRetry: true });
           const next = (res.results || [])[0];
           if (next && next.rows) {
             entry.rs.rows = entry.rs.rows.concat(next.rows);
@@ -1328,8 +1422,7 @@ async function completionsFor(tab, word, value, pos) {
     const cs = connState(conn.id);
     if (!cs.objects.has(tab.db)) {
       try {
-        const sid = await ensureTreeSession(conn.id);
-        const list = await apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(tab.db)}`);
+        const list = await withTreeSession(conn.id, (sid) => apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(tab.db)}`), tab.db);
         cs.objects.set(tab.db, list);
       } catch { /* ignore */ }
     }
@@ -1716,11 +1809,18 @@ function renderTableData(tab) {
     return;
   }
   if (!r) {
-    tab.contentEl.append(h('div', { class: 'empty-state compact' },
+    const empty = h('div', { class: 'empty-state compact' },
       h('span', { html: icon('table') }),
       h('h3', {}, tab.rowsError ? '加载失败' : '没有数据'),
-      h('p', {}, tab.rowsError || '这张表暂时没有可显示的行。')));
+      h('p', {}, tab.rowsError || '这张表暂时没有可显示的行。'));
+    if (tab.rowsError) empty.append(h('button', { class: 'btn sm', onClick: () => loadTableRows(tab) }, '重试'));
+    tab.contentEl.append(empty);
     return;
+  }
+  if (tab.rowsError) {
+    tab.contentEl.append(h('div', { class: 'error-banner' },
+      h('span', {}, tab.rowsError),
+      h('button', { class: 'btn sm', onClick: () => loadTableRows(tab) }, '重试')));
   }
   if (tab.filterOpen) tab.contentEl.append(h('div', { class: 'filter-wrap' }, buildFilterEditor(tab)));
   const qline = buildQueryLine(tab);
@@ -2053,7 +2153,7 @@ async function updateCell(tab, row, col, value) {
     changes: { [column]: value },
     // Optimistic lock: refuse the write when the cell changed since load.
     expected: { [column]: original },
-  }));
+  }), { confirmRetry: true });
   if (!res.affected) throw new Error('没有行被更新（数据可能已被修改）');
   toast('已更新 1 行', 'ok', 1400);
 }
@@ -2075,7 +2175,7 @@ async function deleteRow(tab, row) {
   });
   if (!ok) return;
   try {
-    const res = await withTabSession(tab, (sid) => apiPost('/api/rows/delete', { session: sid, database: tab.db, table: tab.table, pk }));
+    const res = await withTabSession(tab, (sid) => apiPost('/api/rows/delete', { session: sid, database: tab.db, table: tab.table, pk }), { confirmRetry: true });
     toast(`已删除 ${res.affected} 行`, 'ok');
     if (tab.rowsData.rows.length === 1 && tab.page > 0) tab.page--;
     loadTableRows(tab);
@@ -2142,7 +2242,7 @@ async function queryUpdateCell(tab, rs, row, col, value) {
     session: sid, database: rs.database, table: rs.table, pk,
     changes: { [column]: value },
     expected: { [column]: original === null || original === undefined ? null : String(original) },
-  }));
+  }), { confirmRetry: true });
   if (!res.affected) throw new Error('没有行被更新（数据可能已被修改）');
   rs.rows[row][col] = value;
   toast('已更新 1 行', 'ok', 1400);
@@ -2161,7 +2261,7 @@ async function queryDeleteRow(tab, rs, row) {
   });
   if (!ok) return;
   try {
-    const res = await withTabSession(tab, (sid) => apiPost('/api/rows/delete', { session: sid, database: rs.database, table: rs.table, pk }));
+    const res = await withTabSession(tab, (sid) => apiPost('/api/rows/delete', { session: sid, database: rs.database, table: rs.table, pk }), { confirmRetry: true });
     toast(`已删除 ${res.affected} 行`, 'ok');
     rs.rows.splice(row, 1);
     rs.rowCount = rs.rows.length;
@@ -2256,8 +2356,7 @@ async function openDatabaseExport(connId, dbName) {
   if (!conn) { toast('连接不存在', 'err'); return; }
   let objects = [];
   try {
-    const sid = await ensureTreeSession(connId);
-    objects = await apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(dbName)}`);
+    objects = await withTreeSession(connId, (sid) => apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(dbName)}`), dbName);
   } catch (err) { toast(err.message, 'err', 6000); return; }
   const tables = (objects || []).filter((o) => o.type !== 'VIEW');
   const mode = h('select', { class: 'input' },
@@ -2344,8 +2443,7 @@ async function refreshDbObjects(connId, db) {
   cs.objects.delete(db);
   if (!cs.openDbs.has(db)) { renderTree(); return; }
   try {
-    const sid = await ensureTreeSession(connId);
-    const objs = await apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(db)}`);
+    const objs = await withTreeSession(connId, (sid) => apiGet(`/api/objects?session=${encodeURIComponent(sid)}&db=${encodeURIComponent(db)}`), db);
     cs.objects.set(db, objs);
   } catch (err) {
     toast(err.message, 'err', 5000);
@@ -2394,7 +2492,7 @@ async function addRowDialog(tab) {
     }
     try {
       save.disabled = true;
-      const res = await withTabSession(tab, (sid) => apiPost('/api/rows/insert', { session: sid, database: tab.db, table: tab.table, values }));
+      const res = await withTabSession(tab, (sid) => apiPost('/api/rows/insert', { session: sid, database: tab.db, table: tab.table, values }), { confirmRetry: true });
       toast('已插入 1 行' + (res.insertId ? '（id=' + res.insertId + '）' : ''), 'ok');
       m.close();
       loadTableRows(tab);
@@ -2782,7 +2880,7 @@ function renderStructureEditor(tab) {
     try {
       await withTabSession(tab, (sid) => apiPost('/api/table/columns', {
         session: sid, database: tab.db, table: tab.table, columns: cols,
-      }));
+      }), { confirmRetry: true });
       S.tableDetails.delete(tableCacheKey(tab.connId, tab.db, tab.table));
       tab.detail = null;
       tab.structureEditing = false;
@@ -3000,7 +3098,7 @@ function renderProcessRows(tab, tbody, list, limited) {
         const ok = await confirmDialog({ title: '终止连接', message: `确定终止连接 <code>${id}</code>？`, confirmText: '终止', danger: true });
         if (!ok) return;
         try {
-          await withTabSession(tab, (sid) => apiPost('/api/processlist/kill', { session: sid, id }));
+          await withTabSession(tab, (sid) => apiPost('/api/processlist/kill', { session: sid, id }), { confirmRetry: true });
           toast('已发送 KILL', 'ok');
           if (tab.reload) tab.reload();
         } catch (err) { toast(err.message, 'err', 5000); }
@@ -3093,7 +3191,10 @@ function openConnectionDialog(conn = null) {
   const port = h('input', { class: 'input', type: 'number', value: draft.port });
   const user = h('input', { class: 'input', value: draft.user });
   const password = h('input', { class: 'input', type: 'password', placeholder: draft.hasPassword ? '已保存，留空保持不变' : '密码' });
-  const database = h('input', { class: 'input', value: draft.database, placeholder: '可选，默认数据库' });
+  const database = h('input', { class: 'input', value: draft.database, placeholder: '可选，点击「加载数据库」后选择，也可手动输入', list: 'conn-database-list' });
+  const dbOptions = h('datalist', { id: 'conn-database-list' });
+  const dbLoadBtn = h('button', { class: 'btn sm', type: 'button', title: '读取此连接可访问的数据库列表' }, '加载数据库');
+  const dbHint = h('div', { class: 'hint', style: { marginTop: '5px' } }, '可手动输入，或点击「加载数据库」后选择');
   const charset = h('input', { class: 'input', value: draft.charset || 'utf8mb4' });
   const sslMode = h('select', { class: 'input' },
     h('option', { value: 'preferred' }, 'Preferred（优先 TLS）'),
@@ -3106,6 +3207,7 @@ function openConnectionDialog(conn = null) {
   remark.value = draft.remark || '';
 
   const form = h('div');
+  form.append(dbOptions);
   form.append(h('div', { class: 'form-grid' },
     field('连接名称', name),
     field('分组', group),
@@ -3113,7 +3215,7 @@ function openConnectionDialog(conn = null) {
     field('端口', port),
     field('用户名', user),
     field('密码', password),
-    field('默认数据库', database),
+    h('div', { class: 'field' }, h('label', {}, '默认数据库'), h('div', { class: 'row gap-8' }, database, dbLoadBtn), dbHint),
     field('字符集', charset),
     field('SSL 模式', sslMode),
     field('连接超时（秒）', timeout),
@@ -3211,6 +3313,43 @@ function openConnectionDialog(conn = null) {
     return payload;
   };
 
+  let dbListSeq = 0;
+  const invalidateDatabaseList = () => {
+    dbListSeq++;
+    dbOptions.innerHTML = '';
+    dbHint.textContent = '连接参数已变化，请点击「加载数据库」重新读取';
+  };
+  const loadDatabases = async () => {
+    const token = ++dbListSeq;
+    dbLoadBtn.disabled = true;
+    const oldLabel = dbLoadBtn.textContent;
+    dbLoadBtn.textContent = '加载中…';
+    dbHint.textContent = '正在读取数据库列表…';
+    try {
+      const res = await apiPost('/api/connections/databases', collect());
+      if (token !== dbListSeq) return;
+      dbOptions.innerHTML = '';
+      for (const db of res.databases || []) {
+        dbOptions.append(h('option', { value: db.name }, db.system ? `${db.name}（系统库）` : db.name));
+      }
+      dbHint.textContent = `已加载 ${(res.databases || []).length} 个数据库，点击上方输入框可搜索/选择（系统库也包含在内）`;
+      database.focus();
+    } catch (err) {
+      if (token !== dbListSeq) return;
+      dbHint.textContent = '加载数据库失败：' + err.message;
+      toast(err.message, 'err', 6000);
+    } finally {
+      if (token === dbListSeq) {
+        dbLoadBtn.disabled = false;
+        dbLoadBtn.textContent = oldLabel;
+      }
+    }
+  };
+  dbLoadBtn.addEventListener('click', loadDatabases);
+  for (const el of [host, port, user, password, sshEnabled, sshHost, sshPort, sshUser, sshPassword, sshKey, sshAuth, sshPassphrase, sslMode]) {
+    el.addEventListener('change', invalidateDatabaseList);
+  }
+
   const testBtn = h('button', { class: 'btn' }, '测试连接');
   const cancel = h('button', { class: 'btn' }, '取消');
   const save = h('button', { class: 'btn primary' }, editing ? '保存' : '创建');
@@ -3225,6 +3364,7 @@ function openConnectionDialog(conn = null) {
       const res = await apiPost('/api/connections/test', payload);
       testResult.className = 'test-result show ok';
       testResult.innerHTML = `<b>连接成功</b> · MySQL ${escapeHtml(res.server?.version || '')} (${escapeHtml(res.server?.edition || '')}) · ${res.latency} ms · ${escapeHtml(res.server?.hostname || '')}`;
+      loadDatabases();
     } catch (err) {
       testResult.className = 'test-result show err';
       testResult.textContent = '连接失败：' + err.message;

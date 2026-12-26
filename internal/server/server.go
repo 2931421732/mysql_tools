@@ -46,10 +46,12 @@ func (s *Server) Handler() http.Handler {
 		"/api/connections/delete":        s.handleDeleteConnection,
 		"/api/connections/delete-bulk":   s.handleDeleteConnections,
 		"/api/connections/test":          s.handleTestConnection,
+		"/api/connections/databases":     s.handleConnectionDatabases,
 		"/api/connections/import-ncx":    s.handleImportNCX,
 		"/api/connections/export-ncx":    s.handleExportNCX,
 		"/api/session/open":              s.handleOpenSession,
 		"/api/session/close":             s.handleCloseSession,
+		"/api/session/reconnect":         s.handleReconnectSession,
 		"/api/databases":                 s.handleDatabases,
 		"/api/objects":                   s.handleObjects,
 		"/api/table":                     s.handleTable,
@@ -270,7 +272,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func fail(w http.ResponseWriter, status int, err error) {
-	writeJSON(w, status, map[string]any{"error": err.Error()})
+	payload := map[string]any{"error": err.Error()}
+	switch {
+	case mysqlx.IsSessionClosed(err):
+		payload["code"] = "SESSION_EXPIRED"
+	case mysqlx.IsConnectionLost(err):
+		payload["code"] = "DB_CONN_LOST"
+	}
+	writeJSON(w, status, payload)
 }
 
 func truncate(s string, n int) string {

@@ -63,10 +63,23 @@ type Manager struct {
 	// and the AI panel all acquire the same session instead of opening one
 	// MySQL connection each.
 	byConn map[string]*Session
+
+	reconnectMu sync.Mutex
+	reconnects  map[string]*reconnectCall
+}
+
+type reconnectCall struct {
+	done chan struct{}
+	sess *Session
+	err  error
 }
 
 func NewManager() *Manager {
-	return &Manager{sessions: make(map[string]*Session), byConn: make(map[string]*Session)}
+	return &Manager{
+		sessions:   make(map[string]*Session),
+		byConn:     make(map[string]*Session),
+		reconnects: make(map[string]*reconnectCall),
+	}
 }
 
 // acquire returns the live shared session for conn, adding one reference.
@@ -98,6 +111,53 @@ func (m *Manager) Open(conn config.Connection, database string) (*Session, error
 // cannot block the shared session the UI is talking to.
 func (m *Manager) OpenDedicated(conn config.Connection, database string) (*Session, error) {
 	return m.open(conn, database, false)
+}
+
+// InvalidateByConn force-removes the shared session for connID regardless of
+// its reference count. Existing holders will get SESSION_EXPIRED or
+// ErrSessionClosed and can then acquire a fresh session.
+func (m *Manager) InvalidateByConn(connID string) *Session {
+	if connID == "" {
+		return nil
+	}
+	m.mu.Lock()
+	old := m.byConn[connID]
+	if old != nil {
+		delete(m.byConn, connID)
+		if cur, ok := m.sessions[old.ID]; ok && cur == old {
+			delete(m.sessions, old.ID)
+		}
+	}
+	m.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	return old
+}
+
+// Reconnect force-evicts the shared session for a connection and opens a new
+// one. Concurrent callers for the same connection share one attempt. This is
+// the recovery path after a lost TCP/VPN connection; normal Open still reuses
+// a healthy shared session.
+func (m *Manager) Reconnect(conn config.Connection, database string) (*Session, error) {
+	m.reconnectMu.Lock()
+	if call := m.reconnects[conn.ID]; call != nil {
+		m.reconnectMu.Unlock()
+		<-call.done
+		return call.sess, call.err
+	}
+	call := &reconnectCall{done: make(chan struct{})}
+	m.reconnects[conn.ID] = call
+	m.reconnectMu.Unlock()
+
+	m.InvalidateByConn(conn.ID)
+	call.sess, call.err = m.open(conn, database, true)
+
+	m.reconnectMu.Lock()
+	delete(m.reconnects, conn.ID)
+	m.reconnectMu.Unlock()
+	close(call.done)
+	return call.sess, call.err
 }
 
 func (m *Manager) open(conn config.Connection, database string, share bool) (*Session, error) {
@@ -231,10 +291,25 @@ func (m *Manager) Get(id string) (*Session, bool) {
 	m.mu.RLock()
 	s, ok := m.sessions[id]
 	m.mu.RUnlock()
-	if ok {
-		s.touch()
+	if !ok {
+		return nil, false
 	}
-	return s, ok
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		m.mu.Lock()
+		if cur, exists := m.sessions[id]; exists && cur == s {
+			delete(m.sessions, id)
+		}
+		if cur, exists := m.byConn[s.Conn.ID]; exists && cur == s {
+			delete(m.byConn, s.Conn.ID)
+		}
+		m.mu.Unlock()
+		return nil, false
+	}
+	s.touch()
+	return s, true
 }
 
 // Reap closes sessions that have been idle longer than ttl.
@@ -418,7 +493,7 @@ func (s *Session) Run(ctx context.Context, queryID, database, text string, maxRo
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, errors.New("session is closed")
+		return nil, ErrSessionClosed
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	if queryID != "" {
@@ -442,7 +517,7 @@ func (s *Session) Run(ctx context.Context, queryID, database, text string, maxRo
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, errors.New("session is closed")
+		return nil, ErrSessionClosed
 	}
 	curDB := s.currentDB
 	s.mu.Unlock()

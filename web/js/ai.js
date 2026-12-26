@@ -35,6 +35,10 @@ export async function openAssistant(ctx = {}) {
   await bootstrap();
 }
 
+export function adoptAssistantSession(connId, sessionId) {
+  if (live && live.connId === connId && sessionId) live.sessionId = sessionId;
+}
+
 export function closeAssistantForConnection(connId) {
   if (live && live.connId === connId) closeAssistant();
 }
