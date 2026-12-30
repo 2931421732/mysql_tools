@@ -13,6 +13,8 @@ export class Grid {
     this.pk = new Set();
     this.widths = [];
     this.selected = { row: -1, col: -1 };
+    this.rangeSelection = null;
+    this._dragCleanup = null;
     this.sort = null;
     this.editable = false;
     this.emptyText = opts.emptyText || '没有数据';
@@ -29,7 +31,7 @@ export class Grid {
     this.canvas = host.querySelector('.grid-canvas');
 
     this.body.addEventListener('scroll', () => this.onScroll(), { passive: true });
-    this.body.addEventListener('click', (e) => this.onClick(e));
+    this.body.addEventListener('mousedown', (e) => this.onCellMouseDown(e));
     this.body.addEventListener('dblclick', (e) => this.onDblClick(e));
     this.body.addEventListener('contextmenu', (e) => this.onContext(e));
     this.headInner.addEventListener('click', (e) => this.onHeadClick(e));
@@ -45,6 +47,7 @@ export class Grid {
   }
 
   setData({ columns = [], rows = [], pk = [], sort = null, editable = false, emptyText, timestampDisplay = false } = {}) {
+    this._dragCleanup?.();
     const changed = this.signature(columns) !== this.signature(this.columns) || this.widths.length !== columns.length;
     this.columns = columns;
     this.rows = rows;
@@ -54,6 +57,7 @@ export class Grid {
     this.timestampDisplay = !!timestampDisplay;
     if (emptyText) this.emptyText = emptyText;
     this.selected = { row: -1, col: -1 };
+    this.rangeSelection = null;
     this.cellOverrides = new Map();
     if (changed || !this.widths.length) this.computeWidths();
     this.body.scrollTop = 0;
@@ -150,6 +154,9 @@ export class Grid {
     if (value === null || value === undefined) cls += ' null';
     if (value !== null && typeof value === 'string' && value.startsWith('0x')) cls += ' bin';
     if (this.selected.row === row && this.selected.col === ci) cls += ' cell-selected';
+    if (this.rangeSelection && this.rangeSelection.col === ci &&
+        row >= Math.min(this.rangeSelection.startRow, this.rangeSelection.endRow) &&
+        row <= Math.max(this.rangeSelection.startRow, this.rangeSelection.endRow)) cls += ' cell-range-selected';
     if (this.editable && this.opts.canEdit && this.opts.canEdit(row, ci)) cls += ' editable';
     return cls;
   }
@@ -197,14 +204,47 @@ export class Grid {
     return { row: Number(cell.dataset.row), col: Number(cell.dataset.col), cell };
   }
 
-  onClick(e) {
+  onCellMouseDown(e) {
+    if (e.button !== 0 || e.target.closest('.gh-resizer')) return;
     const hit = this.cellFromEvent(e);
     if (!hit) return;
+    e.preventDefault();
     this.select(hit.row, hit.col);
+    this.rangeSelection = { col: hit.col, startRow: hit.row, endRow: hit.row };
+    this._dragCleanup?.();
+
+    const onMove = (ev) => {
+      if (!this.rangeSelection) return;
+      const target = document.elementFromPoint(ev.clientX, ev.clientY);
+      const rowEl = target?.closest('.grid-row[data-row]');
+      if (!rowEl || !this.canvas.contains(rowEl)) return;
+      const row = Number(rowEl.dataset.row);
+      if (row === this.rangeSelection?.endRow) return;
+      this.rangeSelection.endRow = row;
+      this.selected = { row, col: this.rangeSelection.col };
+      this.renderRows();
+    };
+    const onUp = () => {
+      cleanup();
+      const selection = this.rangeSelection;
+      if (selection && selection.startRow !== selection.endRow && this.opts.onSelect) {
+        this.opts.onSelect(this.selected.row, selection.col);
+      }
+    };
+    const cleanup = () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+      if (this._dragCleanup === cleanup) this._dragCleanup = null;
+    };
+    this._dragCleanup = cleanup;
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
   }
 
   select(row, col) {
+    this.rangeSelection = null;
     this.canvas.querySelectorAll('.gc.cell-selected').forEach((el) => el.classList.remove('cell-selected'));
+    this.canvas.querySelectorAll('.gc.cell-range-selected').forEach((el) => el.classList.remove('cell-range-selected'));
     this.canvas.querySelectorAll('.grid-row.selected').forEach((el) => el.classList.remove('selected'));
     this.selected = { row, col };
     const cell = this.canvas.querySelector(`.gc[data-row="${row}"][data-col="${col}"]`);
@@ -289,7 +329,10 @@ export class Grid {
     const hit = this.cellFromEvent(e);
     if (!hit) return;
     e.preventDefault();
-    this.select(hit.row, hit.col);
+    const inRange = this.rangeSelection && this.rangeSelection.col === hit.col &&
+      hit.row >= Math.min(this.rangeSelection.startRow, this.rangeSelection.endRow) &&
+      hit.row <= Math.max(this.rangeSelection.startRow, this.rangeSelection.endRow);
+    if (!inRange) this.select(hit.row, hit.col);
     const items = [];
     const value = this.rows[hit.row][hit.col];
     if (this.opts.onDetail) {
@@ -312,6 +355,15 @@ export class Grid {
     items.push({
       label: '复制列名', icon: 'columns', action: () => copyText(this.columns[hit.col].name),
     });
+    if (inRange) {
+      const { startRow, endRow } = this.rangeSelection;
+      const values = this.rows.slice(Math.min(startRow, endRow), Math.max(startRow, endRow) + 1)
+        .map((row) => row[hit.col] === null || row[hit.col] === undefined ? '' : String(row[hit.col]))
+        .join('\n');
+      items.push({
+        label: '复制选中单列 (TSV)', icon: 'copy', action: () => copyText(values),
+      });
+    }
     if (this.editable) {
       items.push({ sep: true });
       items.push({ label: '编辑单元格', icon: 'pencil', action: () => this.startEdit(hit.row, hit.col, hit.cell) });
@@ -391,6 +443,7 @@ export class Grid {
   }
 
   destroy() {
+    this._dragCleanup?.();
     this.host.innerHTML = '';
     this.host.classList.remove('grid');
   }

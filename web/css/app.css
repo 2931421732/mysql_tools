@@ -388,6 +388,7 @@ html[data-theme="light"] .grid-row:hover { background: rgba(20, 40, 60, .03); }
 .gc.null { color: var(--text-faint); font-style: italic; }
 .gc.bin { color: var(--text-dim); font-family: var(--mono); font-size: 11px; }
 .gc.cell-selected { outline: 1px solid var(--accent); outline-offset: -1px; background: rgba(51, 201, 164, .1); }
+.gc.cell-range-selected { background: rgba(51, 201, 164, .16); }
 .gc.editable:hover::after { content: ""; position: absolute; right: 3px; bottom: 3px; width: 4px; height: 4px; background: var(--accent); border-radius: 1px; opacity: .5; }
 .rowno {
   flex: 0 0 52px; display: flex; align-items: center; justify-content: flex-end; padding-right: 8px;
